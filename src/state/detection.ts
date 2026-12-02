@@ -467,11 +467,12 @@ export const OPENCODE_MANIFEST: DetectionManifest = {
     { id: 'permit.required', pattern: '△ Permission required', state: 'PERMIT' },
     {
       id: 'permit.dismiss-confirm',
-      // Only the captured legacy permission footer qualifies. Question submit
-      // and toggle controls, or a multi-question ⇆ tab prefix, must never
-      // become PERMIT if a toast/border hides their live-bottom recognition.
+      // Match a complete legacy permission footer even if a toast follows it.
+      // Question submit/toggle controls and the question tab prefix cannot
+      // qualify as permission confirmation.
       pattern:
-        '(?:^|\\n)[ \\t]*(?:[┃│][ \\t]*)?(?:↑↓[ \\t]+select[ \\t]+(?:·[ \\t]+)?)?(?:enter confirm[ \\t]+(?:·[ \\t]+)?esc dismiss|esc dismiss[ \\t]+(?:·[ \\t]+)?enter confirm)[ \\t]*(?:\\n[ \\t┃│]*)*$',
+        '(?:^|\\n)[ \\t]*(?:[┃│][ \\t]*)?(?:↑↓[ \\t]+select[ \\t]+(?:·[ \\t]+)?)?(?:enter confirm[ \\t]+(?:·[ \\t]+)?esc dismiss|esc dismiss[ \\t]+(?:·[ \\t]+)?enter confirm)[ \\t]*$',
+      flags: 'm',
       state: 'PERMIT',
     },
     {

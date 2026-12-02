@@ -555,6 +555,14 @@ describe('OPENCODE_MANIFEST classifies real opencode frames', () => {
     });
   });
 
+  test('a notification after the legacy permission footer keeps the prompt visible', () => {
+    const lines = ['  ↑↓ select · enter confirm · esc dismiss', 'Toast: updated'];
+    expect(detectFromPaneContent(lines, OPENCODE_MANIFEST)).toEqual({
+      status: AgentStatus.PERMIT,
+      ruleId: 'permit.dismiss-confirm',
+    });
+  });
+
   test('working frame reads BUSY via the interrupt hint', () => {
     const lines = ['│ Analyzing the codebase structure', '', '■■■■■■⬝⬝⬝⬝⬝⬝', '', 'working · esc to interrupt'];
     expect(detectFromPaneContent(lines, OPENCODE_MANIFEST)).toEqual({
