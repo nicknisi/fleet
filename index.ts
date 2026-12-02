@@ -332,6 +332,7 @@ async function launchTui(): Promise<number> {
       previewAttemptPane = selected.paneId;
       previewAttemptAt = Date.now();
       previewInFlight = true;
+      const answerEpoch = app.answerEpoch;
       try {
         let snapshot;
         try {
@@ -347,11 +348,14 @@ async function launchTui(): Promise<number> {
         if (finished) return;
         const current = app.isLive() || watchingQuestion() ? app.actionState() : app.selectedState();
         if (current?.paneId !== selected.paneId || current.panePid !== selected.panePid) return;
+        // A capture begun before newer answer input or exit/re-entry must not
+        // replace that interaction's screen or finish its question lifecycle.
+        if (answerEpoch !== app.answerEpoch) return;
         app.preview = snapshot;
-        // Submitting, declining or skipping closes the native form: return on
-        // the next frame so nothing typed afterwards reaches the agent.
+        // Submitting can advance a question or close the panel. Observation
+        // retains ownership through redraws; input still requires a live form.
         const lines = snapshot.screen.split('\n');
-        if (app.mode === TuiMode.ANSWER) refreshAnswer(app, lines);
+        if (app.mode === TuiMode.ANSWER) refreshAnswer(app, lines, Date.now(), answerEpoch);
         else if (watchingQuestion() && questionKind(selected.agentType, lines)) tryEnterAnswer(app, actionIO);
         needsRender = true;
         tick();

@@ -246,6 +246,57 @@ describe('Codex question transitions', () => {
     f.app.selectedIndex = f.app.visibleStates().findIndex((row) => row.paneId === f.a.paneId);
     return f;
   };
+  test('a redraw between questions retains answer ownership but discards input until the next form', () => {
+    const { app, io, calls } = fixture();
+    io.capture = () => form;
+    tryEnterAnswer(app, io);
+    handleAnswerInput(app, Buffer.from('\r'), io);
+    refreshAnswer(app, [], 1000);
+    expect(app.mode).toBe(TuiMode.ANSWER);
+    io.capture = () => queue;
+    refreshAnswer(app, queue, 1100);
+    expect(app.mode).toBe(TuiMode.ANSWER);
+    // Exercise input during a real-time redraw independently of the injected
+    // clock above; no key may re-open the native queue or reach its composer.
+    app.answerRedrawAt = Date.now();
+    handleAnswerInput(app, Buffer.from('discarded 2026\r'), io);
+    expect(calls).toEqual(['raw %1 \r']);
+    io.capture = () => ['Second question', ...form];
+    handleAnswerInput(app, Buffer.from('Blue'), io);
+    expect(app.mode).toBe(TuiMode.ANSWER);
+    expect(app.answerRedrawAt).toBeNull();
+    expect(calls).toEqual(['raw %1 \r', 'raw %1 Blue']);
+  });
+  test('unrecognized snapshots have one bounded deadline, and completion stays terminal', () => {
+    const { app, io, calls } = fixture();
+    io.capture = () => form;
+    tryEnterAnswer(app, io);
+    refreshAnswer(app, [], 1000);
+    refreshAnswer(app, ['partial question'], 1800);
+    expect(app.mode).toBe(TuiMode.ANSWER);
+    refreshAnswer(app, ['Press Enter to confirm or Esc to cancel'], 2001);
+    expect(app.mode).toBe(TuiMode.DASHBOARD);
+    refreshAnswer(app, form, 2010);
+    expect(app.mode).toBe(TuiMode.DASHBOARD);
+    expect(calls).toEqual([]);
+  });
+  test('an old preview cannot finish a newer answer or a re-opened interaction on the same pane', () => {
+    const { app, io, calls } = fixture();
+    io.capture = () => form;
+    tryEnterAnswer(app, io);
+    const beforeInput = app.answerEpoch;
+    handleAnswerInput(app, Buffer.from('Blue'), io);
+    refreshAnswer(app, [], 1000, beforeInput);
+    expect(app.mode).toBe(TuiMode.ANSWER);
+    expect(app.answerRedrawAt).toBeNull();
+    const beforeReopen = app.answerEpoch;
+    app.exitAnswer();
+    tryEnterAnswer(app, io);
+    refreshAnswer(app, [], 2000, beforeReopen);
+    expect(app.mode).toBe(TuiMode.ANSWER);
+    expect(app.answerRedrawAt).toBeNull();
+    expect(calls).toEqual(['raw %1 Blue']);
+  });
   test('S opens a live form even while its cached row says permission or busy', () => {
     for (const status of [AgentStatus.PERMIT, AgentStatus.BUSY]) {
       const { app, io, calls } = fixture(status);
@@ -275,6 +326,8 @@ describe('Codex question transitions', () => {
     io.capture = () => [...form, '› New prompt'];
     handleAnswerInput(app, Buffer.from('yes\r'), io);
     expect(calls).toHaveLength(2);
+    expect(app.mode).toBe(TuiMode.ANSWER);
+    refreshAnswer(app, io.capture(''), Date.now() + 1001);
     expect(app.mode).toBe(TuiMode.DASHBOARD);
   });
   test('a delayed question keeps the empty SEND target and previous view; a typed draft wins', () => {

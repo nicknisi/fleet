@@ -73,7 +73,7 @@ beforeEach(async () => {
   );
   writeFileSync(
     join(root, 'question.py'),
-    `import ctypes,os,pathlib,signal,sys,tty
+    `import ctypes,os,pathlib,signal,sys,time,tty
 ctypes.CDLL(None).prctl(15,b"codex",0,0,0)
 tty.setraw(0)
 path=pathlib.Path(sys.argv[1])
@@ -94,6 +94,14 @@ opened=False
 compact=False
 modern=False
 caret=False
+remaining=1
+redraw=False
+def redraw_queue():
+ global remaining,redraw
+ remaining=2
+ redraw=True
+ caret_queue()
+signal.signal(signal.SIGFPE, lambda *_: redraw_queue())
 def modern_queue():
  global modern
  modern=True
@@ -112,7 +120,8 @@ def form():
  footer='enter submit   ctrl+] skip   alt+↓ main prompt   shift+← next question' if compact else 'enter submit   ctrl + ] skip   alt + ↓ main prompt'
  if modern:footer=footer.replace('alt+↓','shift+→')
  if caret:footer=footer.replace('ctrl+]', '^]')
- screen('• Queued follow-up inputs\\n\\nWhich fixture colour?\\n'+choices+'\\n  '+footer)
+ title='Which second colour?' if remaining==1 and redraw else 'Which fixture colour?'
+ screen('• Queued follow-up inputs\\n\\n'+title+'\\n'+choices+'\\n  '+footer)
 keys=[b'\\x1b[1;2D',b'\\x1b[B',b'\\x1b[A',b'\\r',b'\\x1d']
 while True:
  data=os.read(0,4096)
@@ -132,6 +141,13 @@ while True:
    if key==keys[1]:selected=min(1,selected+1)
    elif key==keys[2]:selected=max(0,selected-1)
    elif key in keys[3:]:
+    if remaining>1:
+     remaining-=1
+     selected=0
+     screen('Redrawing question…')
+     time.sleep(.6)
+     form()
+     continue
     result=['Red','Blue'][selected]+' accepted' if key==keys[3] else 'Question skipped'
     screen(result+'\\n› Ask Codex to do anything')
     opened=False
@@ -270,6 +286,27 @@ test.each([
   },
   20000,
 );
+
+test('a delayed redraw between queued questions keeps ANSWER and drops dashboard shortcuts', async () => {
+  const monitorPid = tm('display-message', '-p', '-t', 'monitor', '#{pane_pid}');
+  process.kill(Number(tm('display-message', '-p', '-t', pane, '#{pane_pid}')), 'SIGFPE');
+  await waitFor(() => capture('agent').includes('shift+← to answer'));
+  tm('send-keys', '-t', 'monitor', 's');
+  await waitFor(() => capture().includes('● ANSWER') && capture().includes('Which fixture colour?'));
+  tm('send-keys', '-t', 'monitor', 'Down', 'Enter');
+  await waitFor(() => capture('agent').includes('Redrawing question…'));
+  tm('send-keys', '-t', 'monitor', '-l', 'iq');
+  await Bun.sleep(150);
+  expect(capture()).toContain('● ANSWER');
+  await waitFor(() => capture().includes('● ANSWER') && capture().includes('Which second colour?'));
+  expect(received()).toBe('1b5b313b32441b5b420d');
+  tm('send-keys', '-t', 'monitor', '-l', '\rFLEET_SUFFIX_PROBE');
+  await waitFor(() => !capture().includes('● ANSWER') && capture().includes('[↑↓] nav'));
+  expect(capture('agent')).toContain('Red accepted');
+  expect(received()).toBe('1b5b313b32441b5b420d0d');
+  expect(capture()).not.toContain('● LIVE');
+  expect(tm('display-message', '-p', '-t', 'monitor', '#{pane_pid}')).toBe(monitorPid);
+}, 15000);
 
 test('S checks the live question when its cached row still says permission', async () => {
   const agentPid = Number(tm('display-message', '-p', '-t', pane, '#{pane_pid}'));
