@@ -323,6 +323,61 @@ suite('control-mode transport and fork fallback (in-process)', () => {
   });
 });
 
+suite('dashboard frame rendering', () => {
+  test('a wide preview repaint keeps the header and the rightmost cell', async () => {
+    const { name, pane } = newSession();
+    const script = join(root, 'preview-frame.ts');
+    writeFileSync(
+      script,
+      `
+import { TuiApp, TuiMode } from ${JSON.stringify(join(import.meta.dir, '../src/tui/app.ts'))};
+import { render } from ${JSON.stringify(join(import.meta.dir, '../src/tui/render.ts'))};
+const app = new TuiApp();
+app.updateStates([{ paneId: '%1', paneNum: 1, session: 'fixture', window: 'agy', windowId: '@1',
+  claudeName: null, customName: null, status: 'BUSY', tool: null, project: null, branch: null, ports: [], ts: 0,
+  agentType: 'agy' }]);
+app.mode = TuiMode.PREVIEW;
+let index = 0;
+function paint() {
+  // The real pane is 120 columns. A renderer that overestimates it by one
+  // cell exercises the same wrap as a disagreement about a Unicode glyph.
+  const cols = index === 1 ? 121 : 120;
+  const edge = app.listWidth(cols) + 1;
+  const right = 'right-edge';
+  const content = index === 2 ? 'short preview' : 'x'.repeat(cols - edge - right.length) + right;
+  app.preview = { paneId: '%1', screen: (content + '\\n').repeat(32), cursor: null, at: 0 };
+  process.stdout.write(render(app, { cols, rows: 40 }) + '\\x1b]2;preview-frame-' + index + '\\x07');
+}
+process.stdin.setRawMode(true);
+process.stdin.on('data', () => { index++; paint(); });
+process.stdin.resume();
+process.stdout.write('\\x1b[?1049h');
+paint();
+`,
+    );
+    try {
+      expect(tm(['respawn-pane', '-k', '-t', pane, process.execPath, script]).code).toBe(0);
+      const screens: string[][] = [];
+      for (let index = 0; index < 3; index++) {
+        const deadline = Date.now() + 2000;
+        while (tmOut(['display-message', '-p', '-t', pane, '#{pane_title}']) !== `preview-frame-${index}`) {
+          if (Date.now() >= deadline) throw new Error(`Preview frame ${index} was never painted`);
+          await sleep(15);
+        }
+        screens.push(tmOut(['capture-pane', '-p', '-t', pane]).split('\n'));
+        if (index < 2) tm(['send-keys', '-t', pane, 'Space']);
+      }
+      expect(screens[1]![0]).toStartWith('┌─ fleet');
+      expect(screens[1]![2]).toContain('fixture');
+      expect(screens[0]!.some((line) => line.endsWith('right-edge'))).toBe(true);
+      expect(screens[2]!.some((line) => line.endsWith('short preview'))).toBe(true);
+      expect(screens[2]!.join('\n')).not.toContain('right-edge');
+    } finally {
+      tm(['kill-session', '-t', name]);
+    }
+  });
+});
+
 suite('interaction-time validation', () => {
   test('an old Stop cannot authorize sending over a newer working hook', () => {
     const { name, pane } = newSession();
