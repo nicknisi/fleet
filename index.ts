@@ -799,10 +799,21 @@ async function main(): Promise<number> {
   return launchTui();
 }
 
+async function exitAfterOutput(code: number): Promise<never> {
+  // CLI writes can still be queued when the command finishes. process.exit
+  // discards that queue on a pipe (large JSON rosters were cut at 8–16 KiB).
+  // Wait for both streams to finish. Bun can complete an empty write's callback
+  // before earlier buffered payloads drain, so an empty-write barrier is not enough.
+  await Promise.all(
+    [process.stdout, process.stderr].map((stream) => new Promise<void>((resolve) => stream.end(() => resolve()))),
+  );
+  process.exit(code);
+}
+
 main()
-  .then((code) => process.exit(code))
-  .catch((err) => {
+  .then(exitAfterOutput)
+  .catch(async (err) => {
     restore();
     console.error(err);
-    process.exit(1);
+    await exitAfterOutput(1);
   });

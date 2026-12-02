@@ -8,12 +8,12 @@
 // Run: `bun run build && bun test ./e2e/binary.smoke.ts`
 
 import { test, expect, describe, beforeAll, afterAll } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pkg from '../package.json' with { type: 'json' };
 
-const BIN = join(import.meta.dir, '..', 'dist', 'fleet');
+const BIN = process.env.FLEET_TEST_BIN ?? join(import.meta.dir, '..', 'dist', 'fleet');
 let smokeHome = '';
 
 // Every case runs with tmux unreachable so the binary's degrade-gracefully
@@ -24,9 +24,19 @@ interface ProcResult {
   stderr: string;
 }
 
-function run(args: string[]): ProcResult {
+function run(args: string[], realPipe = false): ProcResult {
   const proc = Bun.spawnSync({
-    cmd: [BIN, ...args],
+    // Bun.spawnSync may back its capture with a file. Python guarantees actual
+    // OS pipes so a queued write followed by process.exit cannot hide here.
+    cmd: realPipe
+      ? [
+          'python3',
+          '-c',
+          'import json,subprocess,sys; p=subprocess.run(sys.argv[1:],capture_output=True,text=True); print(json.dumps(dict(code=p.returncode,stdout=p.stdout,stderr=p.stderr)))',
+          BIN,
+          ...args,
+        ]
+      : [BIN, ...args],
     stdout: 'pipe',
     stderr: 'pipe',
     // Point tmux at a socket that cannot exist so any tmux call fails cleanly.
@@ -39,6 +49,7 @@ function run(args: string[]): ProcResult {
       TMPDIR: smokeHome,
     },
   });
+  if (realPipe) return JSON.parse(proc.stdout.toString());
   return {
     code: proc.exitCode ?? -1,
     stdout: proc.stdout.toString(),
@@ -95,5 +106,44 @@ describe('compiled binary smoke', () => {
     const r = run(['send']);
     expect(r.code).toBe(1);
     expect(r.stderr).toContain('Usage: fleet send');
+  });
+
+  test('large JSON rosters drain completely through a pipe before exit', () => {
+    // Private stale-snapshot fallback exercises the real CLI without touching
+    // a live tmux server. Exceed several pipe buffers and verify the LAST row.
+    const states = Array.from({ length: 200 }, (_, i) => ({
+      paneId: `%${i}`,
+      paneNum: i,
+      panePid: 1000 + i,
+      session: `fixture-${i}`,
+      window: 'agent',
+      windowId: `@${i}`,
+      agentType: 'codex',
+      status: 'IDLE',
+      tracking: 'discovery',
+      claudeName: null,
+      customName: null,
+      tool: null,
+      project: '/fixture/project',
+      branch: null,
+      ports: [],
+      ts: Math.floor(Date.now() / 1000),
+    }));
+    const dir = join(smokeHome, `fleet-${process.getuid?.() ?? 0}`);
+    mkdirSync(dir, { mode: 0o700, recursive: true });
+    const snapshot = join(dir, 'agents-unreachable.sock.json');
+    writeFileSync(snapshot, JSON.stringify({ version: 1, writtenAt: Date.now(), states }), { mode: 0o600 });
+    try {
+      for (const command of ['list', 'status']) {
+        const r = run([command, '--json'], true);
+        expect(r.code).toBe(0);
+        expect(r.stdout.length).toBeGreaterThan(65_536);
+        const body = JSON.parse(r.stdout);
+        expect(body.agents).toHaveLength(200);
+        expect(body.agents.at(-1).pane).toBe('%199');
+      }
+    } finally {
+      rmSync(snapshot);
+    }
   });
 });
