@@ -1,10 +1,42 @@
 import { tmux, tmuxOrThrow } from './ipc.ts';
 
-export function sendKeys(paneId: string, text: string): void {
+function sendPaneInput(
+  paneId: string,
+  args: string[],
+  label: string,
+  expectedPid?: number,
+  expectedCommand?: 'agy',
+): void {
+  if (expectedPid === undefined && expectedCommand === undefined) {
+    tmuxOrThrow(args, label);
+    return;
+  }
+  if (!/^%\d+$/.test(paneId) || expectedPid === undefined || !Number.isSafeInteger(expectedPid) || expectedPid <= 0) {
+    throw new Error('Invalid pane input target');
+  }
+  const owner = `#{==:#{pane_pid},${expectedPid}}`;
+  const command = args.map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+  if (expectedCommand === undefined) {
+    tmuxOrThrow(['if-shell', '-F', '-t', paneId, owner, command], label);
+    return;
+  }
+  // A shell can outlive its foreground Antigravity client with the same
+  // pane_pid. Check both in tmux's command queue before delivering input.
+  const condition = `#{&&:${owner},#{==:#{pane_current_command},${expectedCommand}}}`;
+  const rejected = 'Antigravity no longer owns the pane input';
+  const output = tmuxOrThrow(
+    ['if-shell', '-F', '-t', paneId, condition, command, `display-message -p '${rejected}'`],
+    label,
+  );
+  if (output.trim() === rejected) throw new Error(rejected);
+}
+
+export function sendKeys(paneId: string, text: string, expectedPid?: number, expectedCommand?: 'agy'): void {
+  const send = (args: string[], label: string) => sendPaneInput(paneId, args, label, expectedPid, expectedCommand);
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
     // Retain the existing newline key even when the target has paste mode off.
-    if (i > 0) tmuxOrThrow(['send-keys', '-t', paneId, 'M-Enter'], 'send-keys M-Enter failed');
+    if (i > 0) send(['send-keys', '-t', paneId, 'M-Enter'], 'send-keys M-Enter failed');
     const line = lines[i]!;
     if (line.length === 0) continue;
     // Paste boundaries distinguish queued text from the following key. tmux
@@ -12,23 +44,29 @@ export function sendKeys(paneId: string, text: string): void {
     const buffer = `fleet-send-${process.pid}-${crypto.randomUUID()}`;
     try {
       tmuxOrThrow(['load-buffer', '-b', buffer, '-'], 'load-buffer failed', line);
-      tmuxOrThrow(['paste-buffer', '-p', '-d', '-b', buffer, '-t', paneId], 'paste-buffer failed');
+      send(['paste-buffer', '-p', '-d', '-b', buffer, '-t', paneId], 'paste-buffer failed');
     } finally {
       // -d normally removes it; also clean up if delivery fails. Leave the
       // user's existing buffers alone and preserve any original send error.
       tmux(['delete-buffer', '-b', buffer]);
     }
   }
-  tmuxOrThrow(['send-keys', '-t', paneId, 'Enter'], 'send-keys Enter failed');
+  send(['send-keys', '-t', paneId, 'Enter'], 'send-keys Enter failed');
 }
 
 // Send a sequence of tmux key NAMES (e.g. ['1'], ['Enter'], ['Escape']) — the
 // resolved answer to a permission dialog (see state/permit-keys.ts). No -l:
 // tmux translates named keys itself; single characters pass through as those
 // keys. `--` guards a hypothetical key spec starting with '-'.
-export function sendKeyNames(paneId: string, keys: string[]): void {
+export function sendKeyNames(paneId: string, keys: string[], expectedPid?: number, expectedCommand?: 'agy'): void {
   for (const key of keys) {
-    tmuxOrThrow(['send-keys', '-t', paneId, '--', key], 'send-keys named key failed');
+    sendPaneInput(
+      paneId,
+      ['send-keys', '-t', paneId, '--', key],
+      'send-keys named key failed',
+      expectedPid,
+      expectedCommand,
+    );
   }
 }
 
@@ -46,32 +84,7 @@ const ARROW_NAMES = new Map<number, string>([
 ]);
 
 export function sendRawKey(paneId: string, data: Buffer, expectedPid?: number, expectedCommand?: 'agy'): void {
-  const send = (args: string[], label: string) => {
-    if (expectedPid === undefined && expectedCommand === undefined) {
-      tmuxOrThrow(args, label);
-      return;
-    }
-    if (!/^%\d+$/.test(paneId) || expectedPid === undefined || !Number.isSafeInteger(expectedPid) || expectedPid <= 0) {
-      throw new Error('Invalid passthrough target');
-    }
-    // Raw batches contain only hex bytes / fixed tmux key names. Check process
-    // identity inside tmux's command queue, with no additional read or fork.
-    // A respawn between observer ticks must not receive the previous agent's input.
-    const owner = `#{==:#{pane_pid},${expectedPid}}`;
-    if (expectedCommand === undefined) {
-      tmuxOrThrow(['if-shell', '-F', '-t', paneId, owner, args.join(' ')], label);
-      return;
-    }
-    // A shell can outlive its foreground Antigravity client without changing
-    // pane_pid. Check the foreground command while tmux handles this input.
-    const condition = `#{&&:${owner},#{==:#{pane_current_command},${expectedCommand}}}`;
-    const rejected = 'Antigravity no longer owns the pane input';
-    const output = tmuxOrThrow(
-      ['if-shell', '-F', '-t', paneId, condition, args.join(' '), `display-message -p '${rejected}'`],
-      label,
-    );
-    if (output.trim() === rejected) throw new Error(rejected);
-  };
+  const send = (args: string[], label: string) => sendPaneInput(paneId, args, label, expectedPid, expectedCommand);
   // Keep tmux's encoding for recognized leading keys: named arrows work in
   // copy mode and adapt to the target's application cursor mode. Consume the
   // whole recognized prefix rather than dropping everything after its first key.

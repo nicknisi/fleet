@@ -183,7 +183,7 @@ Fleet tracks seven states, sorted by urgency. The icon and color tell you what's
 
 Press `s` to send a prompt to the selected agent. Fleet never substitutes another agent when the selected one is busy or waiting for input. Submission rechecks the original pane's identity, lifecycle state, and current screen; failed or rejected sends retain the draft. Delivery can fail partway through, so inspect the target before retrying.
 
-**State gating:** Fleet refuses to send to sessions with permission prompts (won't accidentally approve), sessions asking questions (won't answer for you), or dead sessions. Use `--force` in the CLI to override the busy check.
+**State gating:** Fleet refuses to send to sessions with permission prompts, sessions asking questions, or dead sessions. Use `--force` in the CLI to override the busy check where supported. Antigravity prompt sends require a recognized idle composer.
 
 ### Kill Session
 

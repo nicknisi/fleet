@@ -7,7 +7,7 @@ import { codexInputFocus, questionKind } from './answer.ts';
 
 export interface ActionIO {
   readState: (target: AgentState) => AgentState;
-  send: (pane: string, text: string) => void;
+  send: (pane: string, text: string, expectedPid?: number, expectedCommand?: 'agy') => void;
   kill: (pane: string) => void;
   forward: (pane: string, data: Buffer, expectedPid?: number, expectedCommand?: 'agy') => void;
   capture: (pane: string) => string[];
@@ -32,7 +32,8 @@ export function handleSendInput(app: TuiApp, key: KeyEvent, io: Pick<ActionIO, '
         const state = io.readState(app.actionTarget);
         const check = canSendTo(state);
         if (!check.ok) throw new Error(check.reason);
-        io.send(app.actionTarget.paneId, app.sendBuffer);
+        if (state.agentType === 'agy') io.send(state.paneId, app.sendBuffer, state.panePid, 'agy');
+        else io.send(app.actionTarget.paneId, app.sendBuffer);
         app.exitSend();
       } catch (error) {
         // Transport can fail after partial delivery. Retain text but never retry

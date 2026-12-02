@@ -351,25 +351,46 @@ suite('interaction-time validation', () => {
     expect(await waitForScreen(pane, 'current-input')).toBe(true);
     expect(tmOut(['capture-pane', '-p', '-t', pane])).not.toContain('private-old-input');
   });
-  test('Antigravity passthrough stops when the foreground client exits to the same shell', async () => {
+  test('Antigravity accepts input only while the matching client owns the pane', async () => {
     const { name, pane } = newSession();
     const python = Bun.spawnSync(['python3', '-c', 'import sys; print(sys.executable)']);
     expect(python.exitCode).toBe(0);
     const agy = join(root, 'agy');
     const agent = join(root, 'agy-fixture.py');
+    const ready = join(root, 'agy-ready');
     symlinkSync(python.stdout.toString().trim(), agy);
-    writeFileSync(agent, 'print("? for shortcuts", flush=True)\nprint("received:", input(), flush=True)\n');
-    const command = [agy, agent].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+    writeFileSync(
+      agent,
+      [
+        'import pathlib, sys, time',
+        'print("Run this command?\\nesc to cancel", flush=True)',
+        'while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)',
+        'print("? for shortcuts", flush=True)',
+        'print("received:", input(), flush=True)',
+        'print("received:", input(), flush=True)',
+      ].join('\n'),
+    );
+    const command = [agy, agent, ready].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
     try {
       expect(tm(['send-keys', '-t', pane, '-l', command]).code).toBe(0);
       expect(tm(['send-keys', '-t', pane, 'Enter']).code).toBe(0);
+      expect(await waitForScreen(pane, 'esc to cancel')).toBe(true);
+      const refused = fleet(['send', name, 'unsafe-modal-input', '--force']);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain('Agent is busy');
+      expect(tmOut(['capture-pane', '-p', '-t', pane])).not.toContain('unsafe-modal-input');
+
+      writeFileSync(ready, '');
       expect(await waitForScreen(pane, '? for shortcuts')).toBe(true);
       const target = fullRefreshStates(dirs).find((state) => state.paneId === pane);
       expect(target?.agentType).toBe('agy');
       expect(target?.status).toBe(AgentStatus.IDLE);
       const panePid = target!.panePid;
-      sendRawKey(pane, Buffer.from('test-input\r'), panePid, 'agy');
+      expect(fleet(['send', name, 'test-input']).code).toBe(0);
       expect(await waitForScreen(pane, 'received: test-input')).toBe(true);
+      sendKeyNames(pane, ['1', ';', "'"], panePid, 'agy');
+      sendRawKey(pane, Buffer.from('\r'), panePid, 'agy');
+      expect(await waitForScreen(pane, "received: 1;'")).toBe(true);
       const deadline = Date.now() + 2000;
       while (
         tmOut(['display-message', '-p', '-t', pane, '#{pane_current_command}']) === 'agy' &&
@@ -379,6 +400,10 @@ suite('interaction-time validation', () => {
       }
       expect(Number(tmOut(['display-message', '-p', '-t', pane, '#{pane_pid}']))).toBe(panePid!);
       expect(() => sendRawKey(pane, Buffer.from('discard-this-input'), panePid, 'agy')).toThrow(
+        'Antigravity no longer owns the pane input',
+      );
+      expect(() => sendKeyNames(pane, ['4'], panePid, 'agy')).toThrow('Antigravity no longer owns the pane input');
+      expect(() => sendKeys(pane, 'discard-this-input', panePid, 'agy')).toThrow(
         'Antigravity no longer owns the pane input',
       );
       expect(tmOut(['capture-pane', '-p', '-t', pane])).not.toContain('discard-this-input');

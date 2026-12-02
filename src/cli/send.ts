@@ -21,16 +21,19 @@ export function runSend(session: string, prompt: string, states: AgentState[], f
     return 1;
   }
 
-  // Same gating policy as the TUI's send mode; --force overrides BUSY only.
+  // Antigravity also reports unknown modal screens as BUSY. Only an observed
+  // idle composer can accept a prompt there, even with --force.
   const check = canSendTo(target);
-  if (!check.ok && !(force && target.status === AgentStatus.BUSY)) {
-    const hint = target.status === AgentStatus.BUSY ? ' — use --force to override' : '';
+  const canOverride = target.status === AgentStatus.BUSY && target.agentType !== 'agy';
+  if (!check.ok && !(force && canOverride)) {
+    const hint = canOverride ? ' — use --force to override' : '';
     process.stderr.write(`Session '${session}': ${check.reason}${hint}\n`);
     return 1;
   }
 
   try {
-    sendKeys(target.paneId, prompt);
+    if (target.agentType === 'agy') sendKeys(target.paneId, prompt, target.panePid, 'agy');
+    else sendKeys(target.paneId, prompt);
     return 0;
   } catch (err) {
     process.stderr.write(`Failed to send: ${err instanceof Error ? err.message : String(err)}\n`);

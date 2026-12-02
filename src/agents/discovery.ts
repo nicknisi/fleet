@@ -320,31 +320,35 @@ export function readDiscoveryConfig(): DiscoveryConfig {
   return cfg;
 }
 
-// One `ps` pass over the whole process table. Empty on any failure (exotic
-// platform / different flags) so discovery degrades to no-op and fleet behaves as
-// pre-Phase-3 (the pane stays SHELL).
+// Prefer a single scan with foreground ownership. Older ps implementations
+// can still discover the other agent types using the original fields.
 const PS_COMMAND = ['ps', '-eo', 'pid=,ppid=,pgid=,tpgid=,comm='];
+const LEGACY_PS_COMMAND = ['ps', '-eo', 'pid=,ppid=,comm='];
 
 export function readPsTable(): string[] {
   try {
-    const p = Bun.spawnSync({ cmd: PS_COMMAND, stdout: 'pipe', stderr: 'pipe' });
-    if (p.exitCode !== 0) return [];
-    return p.stdout.toString().split('\n');
+    for (const cmd of [PS_COMMAND, LEGACY_PS_COMMAND]) {
+      const p = Bun.spawnSync({ cmd, stdout: 'pipe', stderr: 'ignore' });
+      if (p.exitCode === 0) return p.stdout.toString().split('\n');
+    }
   } catch {
     return [];
   }
+  return [];
 }
 
 // Async twin for the TUI slow tick: same table, non-blocking fork.
 export async function readPsTableAsync(): Promise<string[]> {
   try {
-    const p = Bun.spawn({ cmd: PS_COMMAND, stdout: 'pipe', stderr: 'ignore' });
-    const [stdout, exitCode] = await Promise.all([new Response(p.stdout).text(), p.exited]);
-    if (exitCode !== 0) return [];
-    return stdout.split('\n');
+    for (const cmd of [PS_COMMAND, LEGACY_PS_COMMAND]) {
+      const p = Bun.spawn({ cmd, stdout: 'pipe', stderr: 'ignore' });
+      const [stdout, exitCode] = await Promise.all([new Response(p.stdout).text(), p.exited]);
+      if (exitCode === 0) return stdout.split('\n');
+    }
   } catch {
     return [];
   }
+  return [];
 }
 
 // Thin I/O wrapper the slow loop calls. `captures` are the per-pane lines already
