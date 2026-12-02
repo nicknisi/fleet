@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { detectFromPaneContent, detectFromTitle } from './scraper.ts';
+import { antigravityBackgroundTaskCount, detectFromPaneContent, detectFromTitle } from './scraper.ts';
 import {
   __resetManifestCache,
   CLAUDE_MANIFEST,
@@ -64,6 +64,16 @@ describe('Antigravity CLI discovery', () => {
     expect(detectFromPaneContent(['⣷  Generating...', busy, '>', idle], manifest).status).toBe(AgentStatus.IDLE);
     expect(detectFromPaneContent(['Switch Model', 'Search:'], manifest).status).toBe(AgentStatus.BUSY);
     expect(detectFromPaneContent(['$ '], manifest).status).toBe(AgentStatus.BUSY);
+  });
+
+  test('counts the running commands in the native task panel while the composer remains ready', () => {
+    const running = '  \x1b[33m●\x1b[39m [14:49:57] start fixture \x1b[33mrunning\x1b[39m';
+    const completed = '  ● [14:49:00] finished fixture completed';
+    const frame = [running, '─────', '>', '─────', completed, running, '─────', idle + ' · 2 task(s) · /tasks'];
+    expect(antigravityBackgroundTaskCount(frame)).toBe(1);
+    expect(detectFromPaneContent(frame, loadDetectionManifest('agy')).status).toBe(AgentStatus.IDLE);
+    expect(antigravityBackgroundTaskCount(frame.map((line) => line.replace('running', 'failed')))).toBe(0);
+    expect(antigravityBackgroundTaskCount([...frame, 'Native picker'])).toBe(0);
   });
 
   test('requires a current command approval and sends one native choice key', () => {

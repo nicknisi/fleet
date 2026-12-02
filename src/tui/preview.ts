@@ -109,11 +109,12 @@ export function renderPreviewWithCursor(
 ): PreviewRender {
   const lines: string[] = [];
   const display = STATUS_DISPLAY[state.status];
+  const tasks = state.backgroundTaskCount ? ` · ⧖${state.backgroundTaskCount} background` : '';
 
   const modeTag = passthrough ? ` ${C.cyan}● ${liveTag}${C.reset}` : '';
   const agentName = agentSessionName(state);
   const nameInfo = agentName ? ` · ${agentName}` : '';
-  const title = `${stateIcon(state.status, frame)} ${whereLabel(state)} · ${display.label.toUpperCase()}${nameInfo}${modeTag}`;
+  const title = `${stateIcon(state.status, frame)} ${whereLabel(state)} · ${display.label.toUpperCase()}${tasks}${nameInfo}${modeTag}`;
   const toolInfo = state.tool ? ` · ${state.tool}` : '';
   const portInfo = state.ports.length > 0 ? ` · ⌁${state.ports.join(',')}` : '';
   lines.push(truncateAnsi(`${C.bold}${title}${C.reset}${C.gray}${toolInfo}${portInfo}${C.reset}`, width));

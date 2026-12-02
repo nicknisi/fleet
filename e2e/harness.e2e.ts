@@ -36,6 +36,7 @@ import { fullRefreshStates, fullRefreshStatesTui, refreshActionState } from '../
 import { TmuxControlClient } from '../src/tmux/control.ts';
 import { resolvePermitKeys } from '../src/state/permit-keys.ts';
 import { sendKeys, sendKeyNames, sendRawKey } from '../src/tmux/send.ts';
+import { renderPreview } from '../src/tui/preview.ts';
 import { AgentStatus } from '../src/state/types.ts';
 import {
   __resetSnapshotCacheForTests,
@@ -365,8 +366,11 @@ suite('interaction-time validation', () => {
         'import pathlib, sys, time',
         'print("Run this command?\\nesc to cancel", flush=True)',
         'while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)',
-        'print("? for shortcuts", flush=True)',
+        'def panel(status):',
+        '    print("─────\\n>\\n─────\\n● [14:49:57] fixture task " + status + "\\n─────\\n? for shortcuts   accept-edits · Gemini · low · 1 task(s) · /tasks", flush=True)',
+        'panel("running")',
         'print("received:", input(), flush=True)',
+        'panel("completed")',
         'print("received:", input(), flush=True)',
       ].join('\n'),
     );
@@ -385,9 +389,13 @@ suite('interaction-time validation', () => {
       const target = fullRefreshStates(dirs).find((state) => state.paneId === pane);
       expect(target?.agentType).toBe('agy');
       expect(target?.status).toBe(AgentStatus.IDLE);
+      expect(target?.backgroundTaskCount).toBe(1);
+      expect(renderPreview(target!, 100, 24)[0]).toContain('⧖1 background');
       const panePid = target!.panePid;
       expect(fleet(['send', name, 'test-input']).code).toBe(0);
       expect(await waitForScreen(pane, 'received: test-input')).toBe(true);
+      expect(await waitForScreen(pane, 'fixture task completed')).toBe(true);
+      expect(fullRefreshStates(dirs).find((state) => state.paneId === pane)?.backgroundTaskCount).toBeUndefined();
       sendKeyNames(pane, ['1', ';', "'"], panePid, 'agy');
       sendRawKey(pane, Buffer.from('\r'), panePid, 'agy');
       expect(await waitForScreen(pane, "received: 1;'")).toBe(true);

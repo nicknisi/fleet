@@ -87,6 +87,7 @@ export const STATUS_DISPLAY = {
 import type { GitMetadata } from './git-metadata.ts';
 
 export interface AgentState {
+  backgroundTaskCount?: number;
   paneId: string;
   paneNum: number;
   // Pane process identity for guarding interactions across respawn-pane.

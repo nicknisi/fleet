@@ -33,9 +33,10 @@ export interface LayoutLines {
 // rename via sessionDisplay.
 export function agentRowLabel(row: Extract<DashboardRow, { kind: 'agent' }>): string {
   const label = agentSessionName(row.state) ?? windowLabel(row.state);
-  if (row.grouped) return label;
+  const tasks = row.state.backgroundTaskCount ? `[⧖${row.state.backgroundTaskCount}] ` : '';
+  if (row.grouped) return tasks + label;
   const session = sessionDisplay(row.state);
-  return label === row.state.session ? session : `${session} · ${label}`;
+  return tasks + (label === row.state.session ? session : `${session} · ${label}`);
 }
 
 // Identity follows the same semantic color as the indicator. In particular,
