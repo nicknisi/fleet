@@ -166,6 +166,21 @@ describe('pinned action dispatch', () => {
 });
 
 describe('answering a native question in place', () => {
+  test('OpenCode S verifies the live form before opening or forwarding', () => {
+    const { app, io, calls } = setup();
+    app.updateStates([{ ...state('%1', AgentStatus.PERMIT), agentType: 'opencode' }]);
+    io.capture = () => ['△ Permission required', '↑↓ select · enter confirm · esc dismiss'];
+    expect(tryEnterAnswer(app, io)).toBe(false);
+    io.capture = () => ['  ┃ Choose a colour', '  ┃ ⇆ tab  enter confirm  esc close'];
+    expect(tryEnterAnswer(app, io)).toBe(true);
+    expect(calls).toEqual([]);
+    handleAnswerInput(app, Buffer.from('notes'), io);
+    io.capture = () => ['△ Permission required', '↑↓ select · enter confirm · esc dismiss'];
+    handleAnswerInput(app, Buffer.from('\r'), io);
+    expect(calls).toEqual(['raw %1 notes']);
+    expect(app.mode).toBe(TuiMode.DASHBOARD);
+  });
+
   test('Codex reads focus before numeric choices and preserves digits in notes', () => {
     const { a, app, io, calls } = setup();
     app.updateStates([{ ...a, agentType: 'codex' }]);

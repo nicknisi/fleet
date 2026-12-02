@@ -3,7 +3,7 @@ import { parseKeyEvents, type KeyEvent } from '../terminal/input.ts';
 import { TuiMode, type TuiApp } from './app.ts';
 import { canSendTo } from './send.ts';
 import { canKillSession } from './kill.ts';
-import { codexInputFocus, questionKind } from './answer.ts';
+import { codexInputFocus, questionKind, supportsQuestionAnswer } from './answer.ts';
 
 export interface ActionIO {
   readState: (target: AgentState) => AgentState;
@@ -84,7 +84,7 @@ export function handlePassthroughInput(app: TuiApp, data: Buffer, io: Pick<Actio
 export function tryEnterAnswer(app: TuiApp, io: Pick<ActionIO, 'capture' | 'forward'>): boolean {
   if (app.mode === TuiMode.SEND && app.sendBuffer.length > 0) return false;
   const target = app.mode === TuiMode.SEND ? app.actionState() : app.selectedState();
-  if (!target || !['claude', 'codex'].includes(target.agentType)) return false;
+  if (!target || !supportsQuestionAnswer(target.agentType)) return false;
   try {
     const kind = questionKind(target.agentType, io.capture(target.paneId));
     if (!kind) return false;

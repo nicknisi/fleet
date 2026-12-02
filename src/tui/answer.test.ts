@@ -155,7 +155,8 @@ describe('rows answered in place', () => {
     expect(answersQuestionInPlace(row('claude', AgentStatus.QUESTION))).toBe(true);
     expect(answersQuestionInPlace(row('claude', AgentStatus.PERMIT))).toBe(false);
     expect(answersQuestionInPlace(row('codex', AgentStatus.QUESTION))).toBe(true);
-    expect(answersQuestionInPlace(row('opencode', AgentStatus.QUESTION))).toBe(false);
+    expect(answersQuestionInPlace(row('opencode', AgentStatus.QUESTION))).toBe(true);
+    expect(answersQuestionInPlace(row('opencode', AgentStatus.PERMIT))).toBe(false);
   });
 });
 
@@ -214,4 +215,11 @@ describe('Codex live question controls', () => {
     ])
       expect(questionKind('codex', lines)).toBeNull();
   });
+});
+
+test('OpenCode answers only while its question controls are live', () => {
+  const footer = '  ┃ ⇆ tab  enter confirm  esc close';
+  expect(questionKind('opencode', ['  ┃ Questions', footer, '  ┃', ''])).toBe('form');
+  expect(questionKind('opencode', [footer, '  ┃ Send a message'])).toBeNull();
+  expect(questionKind('opencode', ['  ┃ enter confirm  esc dismiss'])).toBeNull();
 });

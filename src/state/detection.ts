@@ -443,6 +443,8 @@ export const CODEX_MANIFEST: DetectionManifest = {
 // captured opencode frames. Fleet has no opencode hook integration, so every
 // state here is scrape-sourced: opencode was previously only discoverable as
 // BUSY/IDLE via the process scan and could never show a permission prompt.
+// Question controls precede the legacy generic permission footer. OpenCode's
+// forms share "enter confirm / esc dismiss" with older permission dialogs.
 // PERMIT rules precede BUSY (upstream priority is blocked-before-working for
 // opencode). No promptMarker: opencode's composer has no stable idle marker we
 // have a fixture for, so an unmatched screen stays null rather than guessing
@@ -452,11 +454,24 @@ export const OPENCODE_MANIFEST: DetectionManifest = {
   linesFromBottom: 15,
   promptMarker: '',
   rules: [
+    {
+      id: 'question.native-footer',
+      // OpenCode 1.18.31: multi-page/review has ⇆ tab; single-select has
+      // ↑↓ select + enter submit, multi-select has enter toggle. A legacy
+      // ↑↓ select + enter confirm footer alone remains a permission prompt.
+      // OpenCode 2.3 uses esc close while editing a custom answer.
+      pattern:
+        '(?:^|\\n)[ \\t]*(?:[┃│][ \\t]*)?(?:⇆[ \\t]+tab[ \\t]+(?:↑↓[ \\t]+select[ \\t]+)?enter[ \\t]+(?:confirm|submit|toggle)|↑↓[ \\t]+select[ \\t]+enter[ \\t]+(?:submit|toggle))[ \\t]+esc[ \\t]+(?:dismiss|close)[ \\t]*(?:\\n[ \\t┃│]*)*$',
+      state: 'QUESTION',
+    },
     { id: 'permit.required', pattern: '△ Permission required', state: 'PERMIT' },
     {
       id: 'permit.dismiss-confirm',
+      // Only the captured legacy permission footer qualifies. Question submit
+      // and toggle controls, or a multi-question ⇆ tab prefix, must never
+      // become PERMIT if a toast/border hides their live-bottom recognition.
       pattern:
-        'esc dismiss.*(enter confirm|enter submit|enter toggle)|(enter confirm|enter submit|enter toggle).*esc dismiss',
+        '(?:^|\\n)[ \\t]*(?:[┃│][ \\t]*)?(?:↑↓[ \\t]+select[ \\t]+(?:·[ \\t]+)?)?(?:enter confirm[ \\t]+(?:·[ \\t]+)?esc dismiss|esc dismiss[ \\t]+(?:·[ \\t]+)?enter confirm)[ \\t]*(?:\\n[ \\t┃│]*)*$',
       state: 'PERMIT',
     },
     {

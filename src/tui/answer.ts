@@ -1,6 +1,6 @@
 import { stripAnsi } from '../terminal/ansi.ts';
 import { AgentStatus, type AgentState } from '../state/types.ts';
-import { CODEX_MANIFEST, getCompiledRegex } from '../state/detection.ts';
+import { CODEX_MANIFEST, OPENCODE_MANIFEST, getCompiledRegex } from '../state/detection.ts';
 
 export type QuestionKind = 'queued' | 'form' | null;
 
@@ -9,6 +9,11 @@ export type QuestionKind = 'queued' | 'form' | null;
 // status detection, including compact 0.157 shortcuts and wrapped hints.
 export function questionKind(agent: string, lines: string[]): QuestionKind {
   if (agent === 'claude') return isClaudeQuestionForm(lines) ? 'form' : null;
+  if (agent === 'opencode') {
+    const footer = lines.map(stripAnsi).findLast((line) => !/^[\s┃│]*$/.test(line));
+    const rule = OPENCODE_MANIFEST.rules.find((candidate) => candidate.id === 'question.native-footer')!;
+    return footer && getCompiledRegex(rule)?.test(footer) ? 'form' : null;
+  }
   if (agent !== 'codex') return null;
   const rows = lines.map((line) => stripAnsi(line).trimEnd());
   while (rows.length && !rows.at(-1)!.trim()) rows.pop();
@@ -87,7 +92,11 @@ export function isClaudeQuestionForm(lines: string[]): boolean {
   });
 }
 
+export function supportsQuestionAnswer(agent: string): boolean {
+  return ['claude', 'codex', 'opencode'].includes(agent);
+}
+
 // Rows whose native question S answers in place instead of refusing to send.
 export function answersQuestionInPlace(state: AgentState): boolean {
-  return ['claude', 'codex'].includes(state.agentType) && state.status === AgentStatus.QUESTION;
+  return supportsQuestionAnswer(state.agentType) && state.status === AgentStatus.QUESTION;
 }
