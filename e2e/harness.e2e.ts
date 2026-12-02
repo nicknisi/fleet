@@ -25,6 +25,7 @@ import {
   existsSync,
   rmSync,
   realpathSync,
+  symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -349,6 +350,41 @@ suite('interaction-time validation', () => {
     sendRawKey(pane, Buffer.from('current-input'), currentPid);
     expect(await waitForScreen(pane, 'current-input')).toBe(true);
     expect(tmOut(['capture-pane', '-p', '-t', pane])).not.toContain('private-old-input');
+  });
+  test('Antigravity passthrough stops when the foreground client exits to the same shell', async () => {
+    const { name, pane } = newSession();
+    const python = Bun.spawnSync(['python3', '-c', 'import sys; print(sys.executable)']);
+    expect(python.exitCode).toBe(0);
+    const agy = join(root, 'agy');
+    const agent = join(root, 'agy-fixture.py');
+    symlinkSync(python.stdout.toString().trim(), agy);
+    writeFileSync(agent, 'print("? for shortcuts", flush=True)\nprint("received:", input(), flush=True)\n');
+    const command = [agy, agent].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+    try {
+      expect(tm(['send-keys', '-t', pane, '-l', command]).code).toBe(0);
+      expect(tm(['send-keys', '-t', pane, 'Enter']).code).toBe(0);
+      expect(await waitForScreen(pane, '? for shortcuts')).toBe(true);
+      const target = fullRefreshStates(dirs).find((state) => state.paneId === pane);
+      expect(target?.agentType).toBe('agy');
+      expect(target?.status).toBe(AgentStatus.IDLE);
+      const panePid = target!.panePid;
+      sendRawKey(pane, Buffer.from('test-input\r'), panePid, 'agy');
+      expect(await waitForScreen(pane, 'received: test-input')).toBe(true);
+      const deadline = Date.now() + 2000;
+      while (
+        tmOut(['display-message', '-p', '-t', pane, '#{pane_current_command}']) === 'agy' &&
+        Date.now() < deadline
+      ) {
+        await sleep(15);
+      }
+      expect(Number(tmOut(['display-message', '-p', '-t', pane, '#{pane_pid}']))).toBe(panePid!);
+      expect(() => sendRawKey(pane, Buffer.from('discard-this-input'), panePid, 'agy')).toThrow(
+        'Antigravity no longer owns the pane input',
+      );
+      expect(tmOut(['capture-pane', '-p', '-t', pane])).not.toContain('discard-this-input');
+    } finally {
+      tm(['kill-session', '-t', name]);
+    }
   });
   test('concurrent preview and scan captures never share another pane’s buffer', async () => {
     const a = newSession();

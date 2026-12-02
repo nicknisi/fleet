@@ -45,19 +45,32 @@ const ARROW_NAMES = new Map<number, string>([
   [0x44, 'Left'],
 ]);
 
-export function sendRawKey(paneId: string, data: Buffer, expectedPid?: number): void {
+export function sendRawKey(paneId: string, data: Buffer, expectedPid?: number, expectedCommand?: 'agy'): void {
   const send = (args: string[], label: string) => {
-    if (expectedPid === undefined) {
+    if (expectedPid === undefined && expectedCommand === undefined) {
       tmuxOrThrow(args, label);
       return;
     }
-    if (!/^%\d+$/.test(paneId) || !Number.isSafeInteger(expectedPid) || expectedPid <= 0) {
+    if (!/^%\d+$/.test(paneId) || expectedPid === undefined || !Number.isSafeInteger(expectedPid) || expectedPid <= 0) {
       throw new Error('Invalid passthrough target');
     }
     // Raw batches contain only hex bytes / fixed tmux key names. Check process
     // identity inside tmux's command queue, with no additional read or fork.
     // A respawn between observer ticks must not receive the previous agent's input.
-    tmuxOrThrow(['if-shell', '-F', '-t', paneId, `#{==:#{pane_pid},${expectedPid}}`, args.join(' ')], label);
+    const owner = `#{==:#{pane_pid},${expectedPid}}`;
+    if (expectedCommand === undefined) {
+      tmuxOrThrow(['if-shell', '-F', '-t', paneId, owner, args.join(' ')], label);
+      return;
+    }
+    // A shell can outlive its foreground Antigravity client without changing
+    // pane_pid. Check the foreground command while tmux handles this input.
+    const condition = `#{&&:${owner},#{==:#{pane_current_command},${expectedCommand}}}`;
+    const rejected = 'Antigravity no longer owns the pane input';
+    const output = tmuxOrThrow(
+      ['if-shell', '-F', '-t', paneId, condition, args.join(' '), `display-message -p '${rejected}'`],
+      label,
+    );
+    if (output.trim() === rejected) throw new Error(rejected);
   };
   // Keep tmux's encoding for recognized leading keys: named arrows work in
   // copy mode and adapt to the target's application cursor mode. Consume the

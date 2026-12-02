@@ -9,7 +9,7 @@ export interface ActionIO {
   readState: (target: AgentState) => AgentState;
   send: (pane: string, text: string) => void;
   kill: (pane: string) => void;
-  forward: (pane: string, data: Buffer, expectedPid?: number) => void;
+  forward: (pane: string, data: Buffer, expectedPid?: number, expectedCommand?: 'agy') => void;
   capture: (pane: string) => string[];
   cursorVisible: (pane: string) => boolean;
 }
@@ -72,7 +72,7 @@ export function handlePassthroughInput(app: TuiApp, data: Buffer, io: Pick<Actio
     return;
   }
   try {
-    io.forward(target.paneId, data, target.panePid);
+    io.forward(target.paneId, data, target.panePid, target.agentType === 'agy' ? 'agy' : undefined);
   } catch (error) {
     app.exitPassthrough();
     app.actionError = error instanceof Error ? error.message : 'Forwarding failed';
