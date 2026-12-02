@@ -103,17 +103,25 @@ export function tryEnterAnswer(app: TuiApp, io: Pick<ActionIO, 'capture' | 'forw
   }
 }
 
-export function refreshAnswer(app: TuiApp, lines: string[], now = Date.now()): void {
-  if (app.mode !== TuiMode.ANSWER) return;
+export function refreshAnswer(app: TuiApp, lines: string[], now = Date.now(), epoch = app.answerEpoch): void {
+  if (app.mode !== TuiMode.ANSWER || epoch !== app.answerEpoch) return;
   const target = app.actionState();
   const kind = target ? questionKind(target.agentType, lines) : null;
   if (kind === 'form') {
     app.answerOpeningAt = null;
+    app.answerRedrawAt = null;
     return;
   }
   // Shift-Left's redraw can arrive after several snapshots. Until a form is
   // visible no user input is forwarded. Stop waiting after a bounded interval.
   if (target && app.answerOpeningAt !== null && now - app.answerOpeningAt < 3000) return;
+  // Between Codex questions the panel can temporarily disappear or collapse.
+  // Keep ownership briefly, without forwarding or re-opening the queue. One
+  // fixed deadline also returns to Fleet when the last question has closed.
+  if (target?.agentType === 'codex' && app.answerOpeningAt === null) {
+    app.answerRedrawAt ??= now;
+    if (now - app.answerRedrawAt < 1000) return;
+  }
   const timedOut = app.answerOpeningAt !== null;
   app.exitAnswer();
   if (timedOut) app.actionError = 'Question did not open; try S again';
@@ -141,9 +149,10 @@ export function handleAnswerInput(
   try {
     // Re-read the pane before every batch: once the form has closed, further
     // typing must not become a new prompt or reach a permission dialog.
+    app.answerEpoch++;
     const lines = io.capture(target.paneId);
     refreshAnswer(app, lines);
-    if (app.mode !== TuiMode.ANSWER || app.answerOpeningAt !== null) return;
+    if (app.mode !== TuiMode.ANSWER || questionKind(target.agentType, lines) !== 'form') return;
     const focus = target.agentType === 'codex' ? codexInputFocus(lines, io.cursorVisible(target.paneId)) : 'editing';
     io.forward(target.paneId, app.answerInput.prefix(data, focus), target.panePid);
   } catch (error) {

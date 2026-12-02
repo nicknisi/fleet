@@ -56,6 +56,8 @@ export class TuiApp {
   private modeBeforeKill: TuiMode = TuiMode.DASHBOARD;
   private modeBeforeAnswer: TuiMode = TuiMode.DASHBOARD;
   answerOpeningAt: number | null = null;
+  answerRedrawAt: number | null = null;
+  answerEpoch = 0;
   answerInput = new AnswerInput('');
   sendBuffer: string = '';
   renameBuffer: string = '';
@@ -352,6 +354,7 @@ export class TuiApp {
   // A passthrough limited to one native question form: it owns the selected
   // pane like passthrough, and returns to the previous view once it closes.
   enterAnswer(target = this.selectedState(), queued = false): void {
+    this.answerEpoch++;
     this.modeBeforeAnswer =
       this.mode === TuiMode.SEND
         ? this.modeBeforeSend
@@ -361,14 +364,17 @@ export class TuiApp {
     this.actionTarget = target;
     this.actionError = null;
     this.answerOpeningAt = queued ? Date.now() : null;
+    this.answerRedrawAt = null;
     this.answerInput = new AnswerInput(target?.agentType ?? '');
     this.mode = TuiMode.ANSWER;
   }
 
   exitAnswer(): void {
+    this.answerEpoch++;
     this.mode = this.modeBeforeAnswer;
     this.actionTarget = null;
     this.answerOpeningAt = null;
+    this.answerRedrawAt = null;
   }
 
   moveUp(): void {
