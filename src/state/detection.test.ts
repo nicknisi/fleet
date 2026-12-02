@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectFromPaneContent, detectFromTitle } from './scraper.ts';
@@ -505,6 +505,32 @@ describe('claude: field-tested permit phrases', () => {
 //    (herdr/agent-radar-derived patterns). Previously a hook-less opencode could
 //    only ever read BUSY/IDLE from the glyph scan.
 describe('OPENCODE_MANIFEST classifies real opencode frames', () => {
+  test('native question controls are QUESTION rather than PERMIT', () => {
+    const captured = readFileSync(join(import.meta.dir, 'fixtures/opencode-question.txt'), 'utf8').split('\n');
+    expect(detectFromPaneContent(captured, OPENCODE_MANIFEST)).toEqual({
+      status: AgentStatus.QUESTION,
+      ruleId: 'question.native-footer',
+    });
+    expect(
+      detectFromPaneContent(['△ Permission required in earlier output', ...captured], OPENCODE_MANIFEST).status,
+    ).toBe(AgentStatus.QUESTION);
+    for (const footer of [
+      '  ┃  ↑↓ select  enter submit  esc dismiss',
+      '  ┃  ↑↓ select  enter toggle  esc dismiss',
+      '  ┃  ⇆ tab  enter submit  esc dismiss',
+    ]) {
+      expect(detectFromPaneContent([footer], OPENCODE_MANIFEST).status).toBe(AgentStatus.QUESTION);
+    }
+    for (const footer of [
+      '  ┃ ⇆ tab  ↑↓ select  enter confirm  esc dismiss',
+      '  ┃ ↑↓ select  enter submit  esc dismiss',
+      '  ┃ ↑↓ select  enter toggle  esc dismiss',
+    ]) {
+      expect(detectFromPaneContent([footer, 'Toast: updated'], OPENCODE_MANIFEST).status).toBeNull();
+      expect(detectFromPaneContent([footer, '────────'], OPENCODE_MANIFEST).status).toBeNull();
+    }
+  });
+
   test('permission dialog reads PERMIT via the △ marker (first match)', () => {
     const lines = [
       '│  Write src/index.ts',
@@ -523,6 +549,14 @@ describe('OPENCODE_MANIFEST classifies real opencode frames', () => {
 
   test('confirm/dismiss hint line alone reads PERMIT (dialog scrolled past the △)', () => {
     const lines = ['  ↑↓ select · enter confirm · esc dismiss'];
+    expect(detectFromPaneContent(lines, OPENCODE_MANIFEST)).toEqual({
+      status: AgentStatus.PERMIT,
+      ruleId: 'permit.dismiss-confirm',
+    });
+  });
+
+  test('a notification after the legacy permission footer keeps the prompt visible', () => {
+    const lines = ['  ↑↓ select · enter confirm · esc dismiss', 'Toast: updated'];
     expect(detectFromPaneContent(lines, OPENCODE_MANIFEST)).toEqual({
       status: AgentStatus.PERMIT,
       ruleId: 'permit.dismiss-confirm',

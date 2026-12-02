@@ -45,7 +45,7 @@ describe('previewActions', () => {
     const codex = { ...makeState(AgentStatus.QUESTION), agentType: 'codex' };
     expect(previewActions(codex)).toContain('[s] answer');
     expect(previewActions(codex)).not.toContain('send');
-    expect(previewActions({ ...codex, agentType: 'opencode' })).toContain('answer inline');
+    expect(previewActions({ ...codex, agentType: 'opencode' })).toContain('[s] answer');
   });
   test('the live header names answering distinctly from passthrough', () => {
     const live = (tag?: 'LIVE' | 'ANSWER') =>
