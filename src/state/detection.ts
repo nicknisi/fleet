@@ -498,12 +498,58 @@ export const PI_MANIFEST: DetectionManifest = {
   ],
 };
 
+// Antigravity keeps its cancellation footer visible while working and while
+// an interactive card is open. Match the card before classifying the footer.
+// Requiring the footer at the end excludes cards left in the transcript.
+const AGY_NAVIGATE = '[ \\t]*↑/↓ Navigate';
+const AGY_CARD_GAP = '(?:[ \\t]*\\n)*';
+const AGY_FOOTER_END = '(?:[ \\t][^\\n]*)?(?:\\n[ \\t]*)*$';
+const AGY_CANCEL_FOOTER = 'esc to cancel' + AGY_FOOTER_END;
+const AGY_MANIFEST: DetectionManifest = {
+  agent: 'agy',
+  linesFromBottom: 24,
+  promptMarker: '',
+  rules: [
+    {
+      id: 'permit.run-command',
+      pattern:
+        '(?:^|\\n)Requesting permission for:[ \\t]*\\n(?:[^\\n]*\\n){1,16}' +
+        'Run this command\\?[ \\t]*\\n[> \\t]*1\\. Yes, run command[ \\t]*\\n' +
+        '(?:[^\\n]*\\n){0,8}[> \\t]*4\\. No, cancel[ \\t]*\\n' +
+        '(?:[^\\n]*\\n){0,8}' +
+        AGY_NAVIGATE +
+        ' · tab Amend · ctrl\\+g(?: edit/expand(?: command)?)?[ \\t]*\\n' +
+        AGY_CANCEL_FOOTER,
+      state: 'PERMIT',
+      // The digits choose and submit immediately. A following Enter would
+      // reach whatever screen the native client draws next.
+      approveKeys: ['1'],
+      denyKeys: ['4'],
+    },
+    {
+      id: 'question.ask-question',
+      pattern:
+        '(?:^|\\n)Question \\d+/\\d+:[^\\n]*\\n(?:[^\\n]*\\n)*[> \\t]*\\d+\\. Write-in\\.\\.\\.[ \\t]*\\n' +
+        AGY_CARD_GAP +
+        `(?:${AGY_NAVIGATE}[^\\n]* · esc Skip|(?:[^\\n]*\\n)*[ \\t]+enter Submit · esc Back)[ \\t]*\\n` +
+        AGY_CANCEL_FOOTER,
+      state: 'QUESTION',
+    },
+    { id: 'busy.cancel-footer', pattern: '(?:^|\\n)' + AGY_CANCEL_FOOTER, state: 'BUSY' },
+    { id: 'idle.composer', pattern: '(?:^|\\n)\\? for shortcuts' + AGY_FOOTER_END, state: 'IDLE' },
+    // A picker, workspace prompt, or shell after agy exits must not accept a
+    // normal SEND based on missing activity evidence or a cached idle state.
+    { id: 'busy.unknown-screen', pattern: '^', state: 'BUSY' },
+  ],
+};
+
 // --- loader: built-in, replaced wholesale by a valid override ---
 const BUILTINS = {
   claude: CLAUDE_MANIFEST,
   codex: CODEX_MANIFEST,
   pi: PI_MANIFEST,
   opencode: OPENCODE_MANIFEST,
+  agy: AGY_MANIFEST,
 } satisfies Record<string, DetectionManifest>;
 
 function builtinFor(agent: string): DetectionManifest | undefined {

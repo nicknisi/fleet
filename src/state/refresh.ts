@@ -658,6 +658,15 @@ export function refreshActionState(target: AgentState, dirs: AgentDir[]): AgentS
   if (!current || current.panePid !== target.panePid || current.agentType !== target.agentType) {
     throw new Error(`Target ${target.paneId} disappeared or changed`);
   }
+  if (
+    current.agentType === 'agy' &&
+    tmuxOrThrow(
+      ['display-message', '-p', '-t', target.paneId, '#{pane_current_command}'],
+      'Cannot verify Antigravity',
+    ).trim() !== 'agy'
+  ) {
+    throw new Error('Antigravity no longer owns the pane input');
+  }
   const lines = processCaptureOutput(
     tmuxOrThrow(['capture-pane', '-p', '-t', target.paneId], 'Cannot verify target screen'),
     50,

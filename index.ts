@@ -591,7 +591,8 @@ async function launchTui(): Promise<number> {
                   try {
                     if (refreshActionState(sel, dirs).status !== AgentStatus.PERMIT)
                       throw new Error('Permission state changed');
-                    sendKeyNames(sel.paneId, resolvePermitKeys(sel.paneId, sel.agentType, 'approve'));
+                    const preview = app.preview?.paneId === sel.paneId ? app.preview.screen : undefined;
+                    sendKeyNames(sel.paneId, resolvePermitKeys(sel.paneId, sel.agentType, 'approve', preview));
                   } catch (error) {
                     app.actionError = error instanceof Error ? error.message : 'Approval failed';
                   }
@@ -605,7 +606,8 @@ async function launchTui(): Promise<number> {
                   try {
                     if (refreshActionState(sel, dirs).status !== AgentStatus.PERMIT)
                       throw new Error('Permission state changed');
-                    sendKeyNames(sel.paneId, resolvePermitKeys(sel.paneId, sel.agentType, 'deny'));
+                    const preview = app.preview?.paneId === sel.paneId ? app.preview.screen : undefined;
+                    sendKeyNames(sel.paneId, resolvePermitKeys(sel.paneId, sel.agentType, 'deny', preview));
                   } catch (error) {
                     app.actionError = error instanceof Error ? error.message : 'Denial failed';
                   }

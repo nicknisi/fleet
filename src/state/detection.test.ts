@@ -11,6 +11,7 @@ import {
   type DetectionManifest,
 } from './detection.ts';
 import { AgentStatus } from './types.ts';
+import { resolvePermitKeysFromLines } from './permit-keys.ts';
 
 const originalXdg = process.env.XDG_CONFIG_HOME;
 let tempDirs: string[] = [];
@@ -38,6 +39,75 @@ afterEach(() => {
   else process.env.XDG_CONFIG_HOME = originalXdg;
   for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
   __resetManifestCache();
+});
+
+describe('Antigravity CLI discovery', () => {
+  const busy = 'esc to cancel                         accept-edits · Gemini · low';
+  const idle = '? for shortcuts                       accept-edits · Gemini · low';
+  const permission = [
+    'Requesting permission for:',
+    '   printf first-command',
+    '',
+    'Run this command?',
+    '  1. Yes, run command',
+    '> 2. Yes, and always allow in this conversation',
+    '  3. Yes, and always allow (Persist to settings.json)',
+    '  4. No, cancel',
+    '',
+    '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command',
+    busy,
+  ];
+
+  test('classifies the live composer footer and ignores transcript activity', () => {
+    const manifest = loadDetectionManifest('agy');
+    expect(detectFromPaneContent(['⣷  Generating...', '>', busy, ''], manifest).status).toBe(AgentStatus.BUSY);
+    expect(detectFromPaneContent(['⣷  Generating...', busy, '>', idle], manifest).status).toBe(AgentStatus.IDLE);
+    expect(detectFromPaneContent(['Switch Model', 'Search:'], manifest).status).toBe(AgentStatus.BUSY);
+    expect(detectFromPaneContent(['$ '], manifest).status).toBe(AgentStatus.BUSY);
+  });
+
+  test('requires a current command approval and sends one native choice key', () => {
+    const manifest = loadDetectionManifest('agy');
+    const withPersistentDeny = [
+      ...permission.slice(0, 8),
+      '  5. No, and always deny in this conversation',
+      '  6. No, and always deny (Persist to settings.json)',
+      ...permission.slice(8),
+    ];
+    const compact = permission.map((row) => row.replace('ctrl+g edit/expand command', 'ctrl+g'));
+    for (const frame of [permission, withPersistentDeny, compact]) {
+      expect(detectFromPaneContent(frame, manifest).status).toBe(AgentStatus.PERMIT);
+      expect(resolvePermitKeysFromLines(frame, manifest, 'approve', frame.join('\n'))).toEqual(['1']);
+      expect(resolvePermitKeysFromLines(frame, manifest, 'deny', frame.join('\n'))).toEqual(['4']);
+    }
+    const replaced = permission.map((row) => row.replace('first-command', 'second-command'));
+    expect(detectFromPaneContent(replaced, manifest).status).toBe(AgentStatus.PERMIT);
+    expect(() => resolvePermitKeysFromLines(replaced, manifest, 'approve', permission.join('\n'))).toThrow(
+      'Antigravity permission preview changed',
+    );
+    expect(() => resolvePermitKeysFromLines(permission, manifest, 'approve')).toThrow(
+      'Antigravity permission preview changed',
+    );
+    expect(() => resolvePermitKeysFromLines([...permission, '>', idle], manifest, 'approve')).toThrow();
+    expect(() => resolvePermitKeysFromLines([...permission, '>', busy], manifest, 'approve')).toThrow();
+  });
+
+  test('distinguishes native questions from permissions and ordinary pickers', () => {
+    const manifest = loadDetectionManifest('agy');
+    const question = ['Question 1/2: Which option?', '', '> 1. Blue', '  2. Green', '  3. Write-in...', ''];
+    for (const controls of [
+      ['  ↑/↓ Navigate · enter Select · esc Skip'],
+      ['  ↑/↓ Navigate · → Next · space Toggle · enter Submit · esc Skip'],
+      ['  Your answer: a custom response', '', '', '  enter Submit · esc Back'],
+    ]) {
+      const frame = [...question, ...controls, busy];
+      expect(detectFromPaneContent(frame, manifest).status).toBe(AgentStatus.QUESTION);
+      expect(() => resolvePermitKeysFromLines(frame, manifest, 'approve')).toThrow();
+      expect(detectFromPaneContent([...frame, '>', idle], manifest).status).toBe(AgentStatus.IDLE);
+    }
+    const picker = ['Switch Model', '> Gemini', '  ↑/↓ Navigate · enter Confirm', 'Gemini · low'];
+    expect(detectFromPaneContent(picker, manifest).status).toBe(AgentStatus.BUSY);
+  });
 });
 
 // 1. Built-in reproduction — an independent guard that CLAUDE_MANIFEST matches the

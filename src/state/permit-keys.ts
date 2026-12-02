@@ -2,6 +2,7 @@ import { getCompiledRegex, loadDetectionManifest, type DetectionManifest } from 
 import { capturePaneLines, detectFromPaneContent } from './scraper.ts';
 import { AgentStatus } from './types.ts';
 import { stripAnsi } from '../terminal/ansi.ts';
+import { processCaptureOutput } from '../tmux/sessions.ts';
 
 export type PermitAction = 'approve' | 'deny';
 
@@ -21,11 +22,20 @@ export function resolvePermitKeysFromLines(
   lines: string[],
   manifest: DetectionManifest,
   action: PermitAction,
+  previewScreen?: string,
 ): string[] {
   // Use the detector's FULL ordering, not just its permission rules: a busy
   // indicator must beat an old approval prompt lingering in the transcript.
   if (detectFromPaneContent(lines, manifest).status !== AgentStatus.PERMIT) {
     throw new Error('No current permission dialog; inspect the target or use passthrough');
+  }
+  if (manifest.agent === 'agy') {
+    // An identical menu can belong to a different command. Compare the
+    // preview and the live frame, including the command before the choices.
+    const live = processCaptureOutput(stripAnsi(lines.join('\n')), lines.length).join('\n');
+    const shown =
+      previewScreen === undefined ? null : processCaptureOutput(stripAnsi(previewScreen), lines.length).join('\n');
+    if (live !== shown) throw new Error('Antigravity permission preview changed; inspect it and try again');
   }
   const bottomText = stripAnsi(lines.slice(-manifest.linesFromBottom).join('\n'));
 
@@ -47,7 +57,12 @@ export function resolvePermitKeysFromLines(
 // changed since the last scrape tick) and resolve against the owning agent's
 // manifest. `agent` is AgentState.agentType; empty degrades to claude, matching
 // the scrape path's default.
-export function resolvePermitKeys(paneId: string, agent: string, action: PermitAction): string[] {
+export function resolvePermitKeys(
+  paneId: string,
+  agent: string,
+  action: PermitAction,
+  previewScreen?: string,
+): string[] {
   const manifest = loadDetectionManifest(agent.length > 0 ? agent : 'claude');
-  return resolvePermitKeysFromLines(capturePaneLines(paneId), manifest, action);
+  return resolvePermitKeysFromLines(capturePaneLines(paneId), manifest, action, previewScreen);
 }
