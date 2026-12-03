@@ -321,6 +321,60 @@ suite('control-mode transport and fork fallback (in-process)', () => {
   });
 });
 
+suite('dashboard shutdown', () => {
+  test('resize events during output draining never redraw the restored terminal', async () => {
+    const { name, pane } = newSession();
+    const script = join(root, 'resize-on-drain.ts');
+    const report = join(root, 'resize-on-drain.json');
+    writeFileSync(
+      script,
+      `
+import { writeFileSync } from 'node:fs';
+const write = process.stdout.write.bind(process.stdout);
+const end = process.stdout.end.bind(process.stdout);
+let draining = false;
+let lateWrites = 0;
+process.stdout.write = (...args) => {
+  if (draining) lateWrites++;
+  return write(...args);
+};
+process.stdout.end = (...args) => {
+  draining = true;
+  process.stdout.emit('resize');
+  process.emit('SIGWINCH');
+  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ lateWrites }));
+  return end(...args);
+};
+await import(${JSON.stringify(join(import.meta.dir, '../index.ts'))});
+`,
+    );
+    try {
+      expect(
+        tm([
+          'respawn-pane',
+          '-k',
+          '-t',
+          pane,
+          '/usr/bin/env',
+          `TMUX=${tmuxEnv}`,
+          `XDG_CONFIG_HOME=${configDir}`,
+          'FLEET_THEME=dark',
+          process.execPath,
+          script,
+        ]).code,
+      ).toBe(0);
+      expect(await waitForScreen(pane, 'fleet')).toBe(true);
+      expect(tm(['send-keys', '-t', pane, 'q']).code).toBe(0);
+      const deadline = Date.now() + 3000;
+      while (!existsSync(report) && Date.now() < deadline) await sleep(15);
+      expect(existsSync(report)).toBe(true);
+      expect(JSON.parse(readFileSync(report, 'utf8'))).toEqual({ lateWrites: 0 });
+    } finally {
+      tm(['kill-session', '-t', name]);
+    }
+  });
+});
+
 suite('interaction-time validation', () => {
   test('an old Stop cannot authorize sending over a newer working hook', () => {
     const { name, pane } = newSession();
