@@ -388,6 +388,7 @@ async function launchTui(): Promise<number> {
     };
 
     const tick = () => {
+      if (finished) return;
       if (needsRender) {
         draw();
         needsRender = false;
