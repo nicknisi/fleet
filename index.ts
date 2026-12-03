@@ -40,7 +40,7 @@ import { switchClient, killPane, capturePane, paneCursorVisible } from './src/tm
 import { TmuxControlClient } from './src/tmux/control.ts';
 import { shouldAttemptControl, type ControlLatch } from './src/tmux/control-router.ts';
 import { sendKeys, sendKeyNames, sendRawKey } from './src/tmux/send.ts';
-import { resolvePermitKeys } from './src/state/permit-keys.ts';
+import { resolvePermitKeys, type PermitAction } from './src/state/permit-keys.ts';
 import { formatStatusLine } from './src/cli/status.ts';
 import { runNext } from './src/cli/next.ts';
 import { chipSeparator, emitWindowColors, rollupEnabled } from './src/cli/statusline.ts';
@@ -141,6 +141,13 @@ async function launchTui(): Promise<number> {
   const dirs = registry.all(); // read path (agent name rides with each status)
   const statusDirs = registry.statusDirs(); // watcher + file-locating write helpers
   const app = new TuiApp();
+  const answerPermission = (target: AgentState, action: PermitAction) => {
+    if (refreshActionState(target, dirs).status !== AgentStatus.PERMIT) throw new Error('Permission state changed');
+    const preview = app.preview?.paneId === target.paneId ? app.preview.screen : undefined;
+    const keys = resolvePermitKeys(target.paneId, target.agentType, action, preview);
+    if (target.agentType === 'agy') sendKeyNames(target.paneId, keys, target.panePid, 'agy');
+    else sendKeyNames(target.paneId, keys);
+  };
   const actionIO: ActionIO = {
     readState: (target) => refreshActionState(target, dirs),
     send: sendKeys,
@@ -589,9 +596,7 @@ async function launchTui(): Promise<number> {
                   // codex/opencode want Enter, a genuine [y/n] prompt wants a
                   // literal 'y' — resolved per agent + on-screen dialog (#40).
                   try {
-                    if (refreshActionState(sel, dirs).status !== AgentStatus.PERMIT)
-                      throw new Error('Permission state changed');
-                    sendKeyNames(sel.paneId, resolvePermitKeys(sel.paneId, sel.agentType, 'approve'));
+                    answerPermission(sel, 'approve');
                   } catch (error) {
                     app.actionError = error instanceof Error ? error.message : 'Approval failed';
                   }
@@ -603,9 +608,7 @@ async function launchTui(): Promise<number> {
                 const sel = app.selectedState();
                 if (sel && sel.status === AgentStatus.PERMIT) {
                   try {
-                    if (refreshActionState(sel, dirs).status !== AgentStatus.PERMIT)
-                      throw new Error('Permission state changed');
-                    sendKeyNames(sel.paneId, resolvePermitKeys(sel.paneId, sel.agentType, 'deny'));
+                    answerPermission(sel, 'deny');
                   } catch (error) {
                     app.actionError = error instanceof Error ? error.message : 'Denial failed';
                   }

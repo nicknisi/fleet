@@ -20,6 +20,7 @@ import { readLastEvents, deriveStatusFromEvents } from './events.ts';
 import { acknowledgePlan } from './acknowledge.ts';
 import { isJsonObject, type JsonObject, type JsonValue } from '../json.ts';
 import {
+  antigravityBackgroundTaskCount,
   detectFromPaneContent,
   detectFromTitle,
   refineTitleWithScreen,
@@ -117,6 +118,7 @@ const scrapeCache = new Map<string, AgentStatus | null>();
 // observability API can report why the cached scrape slot read what it did,
 // without changing the fusion's status output.
 const scrapeRuleCache = new Map<string, string | null>();
+const backgroundTasksByPane = new Map<string, { panePid: number; count: number }>();
 // When the scrape cache was last rebuilt (epoch seconds). A hook/event write
 // newer than this means the screen has changed since the snapshot — the cached
 // read is stale and must not mask the fresher signal.
@@ -394,6 +396,7 @@ function applySlowCaches(
   const seen = new Set<string>();
   for (const p of panes) {
     seen.add(p.paneId);
+    backgroundTasksByPane.delete(p.paneId);
     const lines = captureCache.get(p.paneId);
     if (!lines) {
       scrapeCache.set(p.paneId, null);
@@ -401,6 +404,10 @@ function applySlowCaches(
       continue;
     }
     const agent = paneAgent.get(p.paneId)?.agent ?? discoveryCache.get(p.paneId)?.agentType ?? 'claude';
+    if (agent === 'agy') {
+      const count = antigravityBackgroundTaskCount(lines);
+      if (count) backgroundTasksByPane.set(p.paneId, { panePid: p.panePid, count });
+    }
     const detected = detectFromPaneContent(lines, loadDetectionManifest(agent));
     scrapeCache.set(p.paneId, detected.status);
     scrapeRuleCache.set(p.paneId, detected.ruleId);
@@ -409,6 +416,7 @@ function applySlowCaches(
     if (!seen.has(paneId)) {
       scrapeCache.delete(paneId);
       scrapeRuleCache.delete(paneId);
+      backgroundTasksByPane.delete(paneId);
     }
   }
   scrapeCacheTs = Math.floor(Date.now() / 1000);
@@ -613,11 +621,13 @@ export function refreshStates(
     }
 
     const git = gitMetadataCache.get(pane.currentPath) ?? null;
+    const background = agentType === 'agy' ? backgroundTasksByPane.get(pane.paneId) : undefined;
 
     states.push({
       paneId: pane.paneId,
       paneNum: pane.paneNum,
       panePid: pane.panePid,
+      backgroundTaskCount: background?.panePid === pane.panePid ? background?.count : undefined,
       session: pane.sessionName,
       window: pane.windowName,
       windowId: pane.windowId,
@@ -657,6 +667,15 @@ export function refreshActionState(target: AgentState, dirs: AgentDir[]): AgentS
   const current = refreshStates(dirs, { panesResult, hookStatuses }).find((s) => s.paneId === target.paneId);
   if (!current || current.panePid !== target.panePid || current.agentType !== target.agentType) {
     throw new Error(`Target ${target.paneId} disappeared or changed`);
+  }
+  if (
+    current.agentType === 'agy' &&
+    tmuxOrThrow(
+      ['display-message', '-p', '-t', target.paneId, '#{pane_current_command}'],
+      'Cannot verify Antigravity',
+    ).trim() !== 'agy'
+  ) {
+    throw new Error('Antigravity no longer owns the pane input');
   }
   const lines = processCaptureOutput(
     tmuxOrThrow(['capture-pane', '-p', '-t', target.paneId], 'Cannot verify target screen'),

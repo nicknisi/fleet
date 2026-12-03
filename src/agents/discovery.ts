@@ -50,7 +50,6 @@ export function normalizeComm(comm: string): string {
   return c;
 }
 
-// Parse `ps -eo pid=,ppid=,comm=` lines into pid->comm and pid->ppid maps. The
 // A discovery pass's output: the agents found plus the debounce map to persist
 // for the next tick.
 export interface DiscoveryScan {
@@ -59,27 +58,31 @@ export interface DiscoveryScan {
 }
 
 // `=` suffixes suppress headers, so every non-blank line is a record: leading
-// pad, right-aligned pid, ppid, then comm (which may itself contain spaces or a
-// path, so it is the whole remainder of the line). comm is normalized at parse
-// time so callers compare against bare command names.
+// pad, pid, ppid, optional process and terminal group IDs, and the command.
+// A terminal group of 0 or -1 means there is no foreground terminal. The
+// remaining text is a command name or path and can include spaces.
 interface PsTable {
   commByPid: Map<number, string>;
   ppidByPid: Map<number, number>;
+  foregroundPids: Set<number>;
 }
 
 export function parsePsTable(psTable: string[]): PsTable {
   const commByPid = new Map<number, string>();
   const ppidByPid = new Map<number, number>();
+  const foregroundPids = new Set<number>();
   for (const line of psTable) {
-    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(?:(\d+)\s+(-?\d+)\s+)?(.+)$/);
     if (!m) continue;
     const pid = parseInt(m[1]!, 10);
     const ppid = parseInt(m[2]!, 10);
     if (Number.isNaN(pid) || Number.isNaN(ppid)) continue;
-    commByPid.set(pid, normalizeComm(m[3]!));
+    const pgid = Number(m[3]);
+    if (pgid > 0 && pgid === Number(m[4])) foregroundPids.add(pid);
+    commByPid.set(pid, normalizeComm(m[5]!));
     ppidByPid.set(pid, ppid);
   }
-  return { commByPid, ppidByPid };
+  return { commByPid, ppidByPid, foregroundPids };
 }
 
 // Walk a pid up its parent chain until a pid is a known pane_pid, returning that
@@ -133,22 +136,23 @@ export function discoverAgents(
     return { agents, lastWorking: nextLastWorking };
   }
 
-  const { commByPid, ppidByPid } = parsePsTable(psTable);
+  const { commByPid, ppidByPid, foregroundPids } = parsePsTable(psTable);
 
   // paneId -> agentType, first allowlisted match per pane wins.
   const agentByPane = new Map<string, string>();
   for (const [pid, comm] of commByPid) {
     if (!opts.allowlist.has(comm)) continue;
+    // Background and headless agy workers do not own the pane's input.
+    if (comm === 'agy' && !foregroundPids.has(pid)) continue;
     const paneId = walkToPane(pid, ppidByPid, panePids);
     if (paneId === null) continue;
     if (!agentByPane.has(paneId)) agentByPane.set(paneId, comm);
   }
 
   for (const [paneId, agentType] of agentByPane) {
-    // Codex also paints ambient braille particles around an idle composer.
-    // Its native working text/title and blocked-state rules are the evidence
-    // used by resolveDiscoveredStatus; an arbitrary screen glyph is ambiguous.
-    const usesScreenGlyph = agentType !== 'codex';
+    // Codex and Antigravity have native working indicators that distinguish
+    // work from braille in ambient UI or transcript text.
+    const usesScreenGlyph = agentType !== 'codex' && agentType !== 'agy';
     const glyph = usesScreenGlyph && GLYPH.test(captures.get(paneId) ?? '');
     if (glyph) {
       nextLastWorking.set(paneId, opts.now);
@@ -259,6 +263,7 @@ export const DEFAULT_ALLOWLIST: readonly string[] = [
   'cursor',
   'opencode',
   'gemini',
+  'agy',
   'amp',
   'droid',
 ];
@@ -315,29 +320,35 @@ export function readDiscoveryConfig(): DiscoveryConfig {
   return cfg;
 }
 
-// One `ps` pass over the whole process table. Empty on any failure (exotic
-// platform / different flags) so discovery degrades to no-op and fleet behaves as
-// pre-Phase-3 (the pane stays SHELL).
+// Prefer a single scan with foreground ownership. Older ps implementations
+// can still discover the other agent types using the original fields.
+const PS_COMMAND = ['ps', '-eo', 'pid=,ppid=,pgid=,tpgid=,comm='];
+const LEGACY_PS_COMMAND = ['ps', '-eo', 'pid=,ppid=,comm='];
+
 export function readPsTable(): string[] {
   try {
-    const p = Bun.spawnSync({ cmd: ['ps', '-eo', 'pid=,ppid=,comm='], stdout: 'pipe', stderr: 'pipe' });
-    if (p.exitCode !== 0) return [];
-    return p.stdout.toString().split('\n');
+    for (const cmd of [PS_COMMAND, LEGACY_PS_COMMAND]) {
+      const p = Bun.spawnSync({ cmd, stdout: 'pipe', stderr: 'ignore' });
+      if (p.exitCode === 0) return p.stdout.toString().split('\n');
+    }
   } catch {
     return [];
   }
+  return [];
 }
 
 // Async twin for the TUI slow tick: same table, non-blocking fork.
 export async function readPsTableAsync(): Promise<string[]> {
   try {
-    const p = Bun.spawn({ cmd: ['ps', '-eo', 'pid=,ppid=,comm='], stdout: 'pipe', stderr: 'ignore' });
-    const [stdout, exitCode] = await Promise.all([new Response(p.stdout).text(), p.exited]);
-    if (exitCode !== 0) return [];
-    return stdout.split('\n');
+    for (const cmd of [PS_COMMAND, LEGACY_PS_COMMAND]) {
+      const p = Bun.spawn({ cmd, stdout: 'pipe', stderr: 'ignore' });
+      const [stdout, exitCode] = await Promise.all([new Response(p.stdout).text(), p.exited]);
+      if (exitCode === 0) return stdout.split('\n');
+    }
   } catch {
     return [];
   }
+  return [];
 }
 
 // Thin I/O wrapper the slow loop calls. `captures` are the per-pane lines already

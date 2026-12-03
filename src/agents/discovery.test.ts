@@ -60,6 +60,26 @@ describe('parsePsTable', () => {
   });
 });
 
+test('discover foreground Antigravity only and leave activity to the manifest', () => {
+  const { agents, lastWorking } = discoverAgents(
+    [
+      '100 1 100 101 zsh',
+      '101 100 101 101 /usr/local/bin/agy',
+      '200 1 200 200 bash',
+      '201 200 201 200 agy',
+      '202 200 202 -1 agy',
+    ],
+    new Map([
+      [100, '%1'],
+      [200, '%2'],
+    ]),
+    new Map([['%1', `> pasted glyph ${SPIN}`]]),
+    opts({ allowlist: new Set(DEFAULT_ALLOWLIST) }),
+  );
+  expect(agents).toEqual([{ paneId: '%1', agentType: 'agy', working: false }]);
+  expect(lastWorking.size).toBe(0);
+});
+
 describe('walkToPane', () => {
   const panePids = new Map<number, string>([[100, '%1']]);
 

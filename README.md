@@ -183,7 +183,7 @@ Fleet tracks seven states, sorted by urgency. The icon and color tell you what's
 
 Press `s` to send a prompt to the selected agent. Fleet never substitutes another agent when the selected one is busy or waiting for input. Submission rechecks the original pane's identity, lifecycle state, and current screen; failed or rejected sends retain the draft. Delivery can fail partway through, so inspect the target before retrying.
 
-**State gating:** Fleet refuses to send to sessions with permission prompts (won't accidentally approve), sessions asking questions (won't answer for you), or dead sessions. Use `--force` in the CLI to override the busy check.
+**State gating:** Fleet refuses to send to sessions with permission prompts, sessions asking questions, or dead sessions. Use `--force` in the CLI to override the busy check where supported. Antigravity prompt sends require a recognized idle composer.
 
 ### Kill Session
 
@@ -221,7 +221,9 @@ The footer shows `LIVE` and the exact target pane while passthrough is active. F
 
 ### Hook-less agents
 
-Fleet also surfaces agents it has **no** hook integration for. On its 5-second refresh it scans the process table for known agent commands — `aider`, `cursor`, `opencode`, `gemini`, `amp`, `droid` (plus `claude`/`codex`/`pi`) — maps each back to its tmux pane, and shows it on the dashboard labeled by type. No install, no config: start `aider` in a pane and it appears within ~5s.
+Fleet also surfaces agents it has **no** hook integration for. On its 5-second refresh it scans the process table for known agent commands — `aider`, `cursor`, `opencode`, `gemini`, `agy`, `amp`, `droid` (plus `claude`/`codex`/`pi`) — maps each back to its tmux pane, and shows it on the dashboard labeled by type. Start one in a pane and it appears within ~5s without installing Fleet hooks.
+
+Start [Google Antigravity CLI](https://antigravity.google/docs/cli/features) with `agy` in a tmux pane. Fleet shows its activity, questions, and supported command approval dialogs. Use `i` in the preview to interact with Antigravity's own controls, including `/model` and `/resume`.
 
 Discovered agents get (nearly) the full status vocabulary, fused from three scrape-tier signals:
 
@@ -286,13 +288,13 @@ Selection walks this chain and stops at the first hit:
 
 Beyond the theme chain above, Fleet reads a handful of tmux user options — set them live with `tmux set -g <option> <value>` or drop them in `~/.tmux.conf`. All are optional, and changes take effect within one 5-second refresh (no restart).
 
-| Option                      | Default       | Description                                                                                                                                                                             |
-| --------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@fleet-theme`              | auto          | Pin the palette to `light` or `dark` (see [Theming](#theming)).                                                                                                                         |
-| `@fleet_bell`               | `off`         | Ring the terminal bell on a cross-session transition. Off keeps Fleet silent at scale; the visual flash fires regardless.                                                               |
-| `@fleet_discover`           | `on`          | Discover agents with no hook integration from the process table. Set `off` to disable.                                                                                                  |
-| `@fleet_discover_agents`    | built-in list | Comma-separated allowlist of command names to treat as agents. **Replaces** the default `claude,codex,pi,aider,cursor,opencode,gemini,amp,droid`, so keep the built-ins you still want. |
-| `@fleet_discover_idle_secs` | `3`           | Grace period (seconds) before a discovered agent flips working → idle, absorbing a single spinner-less frame.                                                                           |
+| Option                      | Default       | Description                                                                                                                                                                                 |
+| --------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@fleet-theme`              | auto          | Pin the palette to `light` or `dark` (see [Theming](#theming)).                                                                                                                             |
+| `@fleet_bell`               | `off`         | Ring the terminal bell on a cross-session transition. Off keeps Fleet silent at scale; the visual flash fires regardless.                                                                   |
+| `@fleet_discover`           | `on`          | Discover agents with no hook integration from the process table. Set `off` to disable.                                                                                                      |
+| `@fleet_discover_agents`    | built-in list | Comma-separated allowlist of command names to treat as agents. **Replaces** the default `claude,codex,pi,aider,cursor,opencode,gemini,agy,amp,droid`, so keep the built-ins you still want. |
+| `@fleet_discover_idle_secs` | `3`           | Grace period (seconds) before a discovered agent flips working → idle, absorbing a single spinner-less frame.                                                                               |
 
 Environment variables `FLEET_THEME` (`light`/`dark`) and `NO_COLOR` are honored too — see [Theming](#theming).
 

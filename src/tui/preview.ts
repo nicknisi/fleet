@@ -1,5 +1,5 @@
 import { C } from '../terminal/colors.ts';
-import { truncateAnsi } from '../terminal/ansi.ts';
+import { truncateAnsi, visibleLength } from '../terminal/ansi.ts';
 import { AgentStatus, STATUS_DISPLAY, agentSessionName, whereLabel, type AgentState } from '../state/types.ts';
 import { processCaptureAligned, processCaptureOutput } from '../tmux/sessions.ts';
 import { tmuxAsync } from '../tmux/ipc.ts';
@@ -109,14 +109,16 @@ export function renderPreviewWithCursor(
 ): PreviewRender {
   const lines: string[] = [];
   const display = STATUS_DISPLAY[state.status];
+  const tasks = state.backgroundTaskCount ? ` · ⧖${state.backgroundTaskCount} background` : '';
 
   const modeTag = passthrough ? ` ${C.cyan}● ${liveTag}${C.reset}` : '';
   const agentName = agentSessionName(state);
   const nameInfo = agentName ? ` · ${agentName}` : '';
-  const title = `${stateIcon(state.status, frame)} ${whereLabel(state)} · ${display.label.toUpperCase()}${nameInfo}${modeTag}`;
+  const title = `${stateIcon(state.status, frame)} ${whereLabel(state)} · ${display.label.toUpperCase()}${tasks}${nameInfo}`;
+  const titleWithMode = modeTag ? `${truncateAnsi(title, width - visibleLength(modeTag))}${modeTag}` : title;
   const toolInfo = state.tool ? ` · ${state.tool}` : '';
   const portInfo = state.ports.length > 0 ? ` · ⌁${state.ports.join(',')}` : '';
-  lines.push(truncateAnsi(`${C.bold}${title}${C.reset}${C.gray}${toolInfo}${portInfo}${C.reset}`, width));
+  lines.push(truncateAnsi(`${C.bold}${titleWithMode}${C.reset}${C.gray}${toolInfo}${portInfo}${C.reset}`, width));
   lines.push(`${C.gray}${'─'.repeat(width)}${C.reset}`);
   // Pane content starts after the title + separator rows above.
   const CONTENT_ROW_OFFSET = 2;

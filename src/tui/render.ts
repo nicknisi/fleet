@@ -14,27 +14,38 @@ import type { TerminalSize } from '../terminal/terminal.ts';
 // update until the frame is complete.
 const SYNC_BEGIN = '\x1b[?2026h';
 const SYNC_END = '\x1b[?2026l';
+const WRAP_OFF = '\x1b[?7l';
+const WRAP_ON = '\x1b[?7h';
 
 export function render(app: TuiApp, size: TerminalSize): string {
   const out: string[] = [];
   const { cols, rows } = size;
+  const writeLine = (line = '', newline = true) => {
+    // With wrap disabled, a full row leaves the cursor in its last cell.
+    // Erase before drawing so that cell and its glyph are preserved.
+    out.push('\x1b[K', line);
+    if (newline) out.push('\r\n');
+  };
 
   // Draw each frame as one synchronized update with the cursor hidden. A slow
   // or loaded terminal may otherwise show a part-drawn frame, with the
   // passthrough caret's visible cursor wherever the write had reached.
   // Terminals without mode 2026 ignore it. Then home the cursor and overwrite
   // in place (no screen clear, to avoid flicker).
-  out.push(SYNC_BEGIN, '\x1b[?25l', '\x1b[H');
+  // Terminals and Fleet can disagree on glyph width. One wide preview row
+  // must not wrap and scroll the already-drawn header out of the screen.
+  out.push(SYNC_BEGIN, '\x1b[?25l', '\x1b[H', WRAP_OFF);
 
   if (cols < 20 || rows < 6) {
-    out.push(`${C.gray}Terminal too small${C.reset}\x1b[K`, '\x1b[?25l', SYNC_END);
+    writeLine(`${C.gray}Terminal too small${C.reset}`, false);
+    out.push(WRAP_ON, '\x1b[?25l', SYNC_END);
     return out.join('');
   }
 
   // Header (may be multiple lines)
   const headerLines = renderHeader(app, cols);
   for (const hl of headerLines) {
-    out.push(hl + '\x1b[K\r\n');
+    writeLine(hl);
   }
 
   const footerLines = renderFooter(app, cols);
@@ -71,14 +82,14 @@ export function render(app: TuiApp, size: TerminalSize): string {
     const selected = app.selectedState();
     const overlayLines = app.mode === TuiMode.DECISION && selected ? renderDecision(selected) : renderHelp();
     for (let i = 0; i < contentRows; i++) {
-      out.push(truncateAnsi(overlayLines[i] ?? '', cols) + '\x1b[K\r\n');
+      writeLine(truncateAnsi(overlayLines[i] ?? '', cols));
       linesWritten++;
     }
   } else if (modalLines) {
-    out.push('\x1b[K\r\n');
+    writeLine();
     linesWritten++;
     for (let i = 0; i < contentRows - 1 && i < modalLines.length; i++) {
-      out.push(truncateAnsi(modalLines[i]!, cols) + '\x1b[K\r\n');
+      writeLine(truncateAnsi(modalLines[i]!, cols));
       linesWritten++;
     }
   } else if (app.mode === TuiMode.PREVIEW || app.isLive()) {
@@ -87,7 +98,7 @@ export function render(app: TuiApp, size: TerminalSize): string {
     const listWidth = app.listWidth(cols);
     const previewWidth = cols - listWidth - 1;
 
-    out.push('\x1b[K\r\n');
+    writeLine();
     linesWritten++;
     // contentRows - 1: the spacer above consumed one content row.
     const sessionLines = renderSessionList(app, contentRows - 1, listWidth);
@@ -118,42 +129,41 @@ export function render(app: TuiApp, size: TerminalSize): string {
     for (let row = 0; row < contentRows - 1; row++) {
       const sessionLine = sessionLines[row] ?? '';
       const previewLine = previewLines[row] ?? '';
-      out.push(sessionLine);
       // Must be the same width function the layout builders pad with — a
       // code-unit count (string .length) disagrees on surrogate-pair glyphs
       // like nerd-font icons in window names, shifting the divider per row.
       const sessionVis = visibleLength(sessionLine);
-      if (sessionVis < listWidth) out.push(' '.repeat(listWidth - sessionVis));
+      const padding = ' '.repeat(Math.max(0, listWidth - sessionVis));
       // Divider affordance: a dim thin line at rest, a bright heavy line the
       // moment the cursor enters the grab zone (hover) or a drag is underway —
       // the glyph visibly thickens so users can tell the line is draggable.
-      if (app.dragging) out.push(`${C.cyanBold}┃${C.reset}`);
-      else if (app.hoverDivider) out.push(`${C.cyan}┃${C.reset}`);
-      else out.push(`${C.gray}│${C.reset}`);
-      out.push(previewLine);
+      const divider = app.dragging
+        ? `${C.cyanBold}┃${C.reset}`
+        : app.hoverDivider
+          ? `${C.cyan}┃${C.reset}`
+          : `${C.gray}│${C.reset}`;
       // Preview content is untrusted captured pane ANSI and may leave an open
       // SGR (e.g. a diff line's background). Seal the boundary with a literal
       // reset — unconditional, since the leaking codes are real ANSI even when
       // our own colors are disabled — so it can't bleed through `\x1b[K` or
       // into the next row's list column.
-      out.push('\x1b[0m');
-      out.push('\x1b[K\r\n');
+      writeLine(sessionLine + padding + divider + previewLine + '\x1b[0m');
       linesWritten++;
     }
   } else {
     // Dashboard mode — contentRows - 1 list rows after the spacer.
-    out.push('\x1b[K\r\n');
+    writeLine();
     linesWritten++;
     const sessionLines = renderSessionList(app, contentRows - 1, cols);
     for (const line of sessionLines) {
-      out.push(line + '\x1b[K\r\n');
+      writeLine(line);
       linesWritten++;
     }
   }
 
   // Clear remaining content rows
   while (linesWritten < contentRows) {
-    out.push('\x1b[K\r\n');
+    writeLine();
     linesWritten++;
   }
 
@@ -161,13 +171,13 @@ export function render(app: TuiApp, size: TerminalSize): string {
   const footerStart = rows - footerLines.length + 1;
   for (let i = 0; i < footerLines.length; i++) {
     out.push(`\x1b[${footerStart + i};1H`);
-    out.push(footerLines[i]!);
-    out.push('\x1b[K');
+    writeLine(footerLines[i]!, false);
   }
 
   // Caret: show the hardware cursor at the passthrough typing position, or hide
   // it (idempotent) on every other frame. Last write wins over the footer's
   // trailing cursor position.
+  out.push(WRAP_ON);
   if (cursorPos) out.push(`\x1b[${cursorPos.line};${cursorPos.col}H\x1b[?25h`);
   else out.push('\x1b[?25l');
 

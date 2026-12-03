@@ -13,6 +13,22 @@ import {
 
 const SCRAPE_LINES = 50;
 
+// The native task count includes completed commands. Only running rows in the
+// panel immediately above the live footer count as background work.
+export function antigravityBackgroundTaskCount(lines: string[]): number {
+  const frame = lines.slice(-24).map((line) => stripAnsi(line).trim());
+  if (!/^\? for shortcuts\s+.* · [1-9]\d* task\(s\) · \/tasks$/.test(frame.pop() ?? '')) return 0;
+  const separator = /^─{3,}$/;
+  if (!separator.test(frame.pop() ?? '')) return 0;
+  const start = frame.findLastIndex((line) => separator.test(line));
+  if (start < 0) return 0;
+  return frame
+    .slice(start + 1)
+    .join('\n')
+    .split(/(?=^\S+ \[\d{2}:\d{2}:\d{2}\] )/m)
+    .filter((row) => /^● \[\d{2}:\d{2}:\d{2}\] [\s\S]+\s+running$/.test(row.trim())).length;
+}
+
 // Maps a manifest rule's serialized state onto the AgentStatus the scraper emits.
 const RULE_STATE_TO_STATUS = {
   PERMIT: AgentStatus.PERMIT,

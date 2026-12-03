@@ -25,6 +25,7 @@ import {
   existsSync,
   rmSync,
   realpathSync,
+  symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +36,7 @@ import { fullRefreshStates, fullRefreshStatesTui, refreshActionState } from '../
 import { TmuxControlClient } from '../src/tmux/control.ts';
 import { resolvePermitKeys } from '../src/state/permit-keys.ts';
 import { sendKeys, sendKeyNames, sendRawKey } from '../src/tmux/send.ts';
+import { renderPreview } from '../src/tui/preview.ts';
 import { AgentStatus } from '../src/state/types.ts';
 import {
   __resetSnapshotCacheForTests,
@@ -321,6 +323,61 @@ suite('control-mode transport and fork fallback (in-process)', () => {
   });
 });
 
+suite('dashboard frame rendering', () => {
+  test('a wide preview repaint keeps the header and the rightmost cell', async () => {
+    const { name, pane } = newSession();
+    const script = join(root, 'preview-frame.ts');
+    writeFileSync(
+      script,
+      `
+import { TuiApp, TuiMode } from ${JSON.stringify(join(import.meta.dir, '../src/tui/app.ts'))};
+import { render } from ${JSON.stringify(join(import.meta.dir, '../src/tui/render.ts'))};
+const app = new TuiApp();
+app.updateStates([{ paneId: '%1', paneNum: 1, session: 'fixture', window: 'agy', windowId: '@1',
+  claudeName: null, customName: null, status: 'BUSY', tool: null, project: null, branch: null, ports: [], ts: 0,
+  agentType: 'agy' }]);
+app.mode = TuiMode.PREVIEW;
+let index = 0;
+function paint() {
+  // The real pane is 120 columns. A renderer that overestimates it by one
+  // cell exercises the same wrap as a disagreement about a Unicode glyph.
+  const cols = index === 1 ? 121 : 120;
+  const edge = app.listWidth(cols) + 1;
+  const right = 'right-edge';
+  const content = index === 2 ? 'short preview' : 'x'.repeat(cols - edge - right.length) + right;
+  app.preview = { paneId: '%1', screen: (content + '\\n').repeat(32), cursor: null, at: 0 };
+  process.stdout.write(render(app, { cols, rows: 40 }) + '\\x1b]2;preview-frame-' + index + '\\x07');
+}
+process.stdin.setRawMode(true);
+process.stdin.on('data', () => { index++; paint(); });
+process.stdin.resume();
+process.stdout.write('\\x1b[?1049h');
+paint();
+`,
+    );
+    try {
+      expect(tm(['respawn-pane', '-k', '-t', pane, process.execPath, script]).code).toBe(0);
+      const screens: string[][] = [];
+      for (let index = 0; index < 3; index++) {
+        const deadline = Date.now() + 2000;
+        while (tmOut(['display-message', '-p', '-t', pane, '#{pane_title}']) !== `preview-frame-${index}`) {
+          if (Date.now() >= deadline) throw new Error(`Preview frame ${index} was never painted`);
+          await sleep(15);
+        }
+        screens.push(tmOut(['capture-pane', '-p', '-t', pane]).split('\n'));
+        if (index < 2) tm(['send-keys', '-t', pane, 'Space']);
+      }
+      expect(screens[1]![0]).toStartWith('┌─ fleet');
+      expect(screens[1]![2]).toContain('fixture');
+      expect(screens[0]!.some((line) => line.endsWith('right-edge'))).toBe(true);
+      expect(screens[2]!.some((line) => line.endsWith('short preview'))).toBe(true);
+      expect(screens[2]!.join('\n')).not.toContain('right-edge');
+    } finally {
+      tm(['kill-session', '-t', name]);
+    }
+  });
+});
+
 suite('interaction-time validation', () => {
   test('an old Stop cannot authorize sending over a newer working hook', () => {
     const { name, pane } = newSession();
@@ -350,6 +407,139 @@ suite('interaction-time validation', () => {
     expect(await waitForScreen(pane, 'current-input')).toBe(true);
     expect(tmOut(['capture-pane', '-p', '-t', pane])).not.toContain('private-old-input');
   });
+  test('Antigravity accepts input only while the matching client owns the pane', async () => {
+    const { name, pane } = newSession();
+    const python = Bun.spawnSync(['python3', '-c', 'import sys; print(sys.executable)']);
+    expect(python.exitCode).toBe(0);
+    const agy = join(root, 'agy');
+    const agent = join(root, 'agy-fixture.py');
+    const ready = join(root, 'agy-ready');
+    symlinkSync(python.stdout.toString().trim(), agy);
+    writeFileSync(
+      agent,
+      [
+        'import pathlib, sys, time',
+        'print("Run this command?\\nesc to cancel", flush=True)',
+        'while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)',
+        'def panel(status):',
+        '    print("─────\\n>\\n─────\\n● [14:49:57] fixture task " + status + "\\n─────\\n? for shortcuts   accept-edits · Gemini · low · 1 task(s) · /tasks", flush=True)',
+        'panel("running")',
+        'print("received:", input(), flush=True)',
+        'panel("completed")',
+        'print("received:", input(), flush=True)',
+      ].join('\n'),
+    );
+    const command = [agy, agent, ready].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+    try {
+      expect(tm(['send-keys', '-t', pane, '-l', command]).code).toBe(0);
+      expect(tm(['send-keys', '-t', pane, 'Enter']).code).toBe(0);
+      expect(await waitForScreen(pane, 'esc to cancel')).toBe(true);
+      const refused = fleet(['send', name, 'unsafe-modal-input', '--force']);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain('Agent is busy');
+      expect(tmOut(['capture-pane', '-p', '-t', pane])).not.toContain('unsafe-modal-input');
+
+      writeFileSync(ready, '');
+      expect(await waitForScreen(pane, '? for shortcuts')).toBe(true);
+      const target = fullRefreshStates(dirs).find((state) => state.paneId === pane);
+      expect(target?.agentType).toBe('agy');
+      expect(target?.status).toBe(AgentStatus.IDLE);
+      expect(target?.backgroundTaskCount).toBe(1);
+      expect(renderPreview(target!, 100, 24)[0]).toContain('⧖1 background');
+      const panePid = target!.panePid;
+      expect(fleet(['send', name, 'test-input']).code).toBe(0);
+      expect(await waitForScreen(pane, 'received: test-input')).toBe(true);
+      expect(await waitForScreen(pane, 'fixture task completed')).toBe(true);
+      expect(fullRefreshStates(dirs).find((state) => state.paneId === pane)?.backgroundTaskCount).toBeUndefined();
+      sendKeyNames(pane, ['1', ';', "'"], panePid, 'agy');
+      sendRawKey(pane, Buffer.from('\r'), panePid, 'agy');
+      expect(await waitForScreen(pane, "received: 1;'")).toBe(true);
+      const deadline = Date.now() + 2000;
+      while (
+        tmOut(['display-message', '-p', '-t', pane, '#{pane_current_command}']) === 'agy' &&
+        Date.now() < deadline
+      ) {
+        await sleep(15);
+      }
+      expect(Number(tmOut(['display-message', '-p', '-t', pane, '#{pane_pid}']))).toBe(panePid!);
+      expect(() => sendRawKey(pane, Buffer.from('discard-this-input'), panePid, 'agy')).toThrow(
+        'Antigravity no longer owns the pane input',
+      );
+      expect(() => sendKeyNames(pane, ['4'], panePid, 'agy')).toThrow('Antigravity no longer owns the pane input');
+      expect(() => sendKeys(pane, 'discard-this-input', panePid, 'agy')).toThrow(
+        'Antigravity no longer owns the pane input',
+      );
+      expect(tmOut(['capture-pane', '-p', '-t', pane])).not.toContain('discard-this-input');
+    } finally {
+      tm(['kill-session', '-t', name]);
+    }
+  });
+  test('Antigravity long-card shortcuts and a narrow LIVE preview work through the monitor', async () => {
+    const { name, pane } = newSession();
+    const monitor = `${name}-monitor`;
+    const agy = join(root, `${name}-agy`, 'agy');
+    const agent = join(root, `${name}-approval.py`);
+    const output = join(root, `${name}-approval-keys`);
+    const python = Bun.spawnSync(['python3', '-c', 'import sys; print(sys.executable)']);
+    expect(python.exitCode).toBe(0);
+    mkdirSync(join(root, `${name}-agy`));
+    symlinkSync(python.stdout.toString().trim(), agy);
+    writeFileSync(output, '');
+    writeFileSync(
+      agent,
+      `import os, signal, sys, tty
+tty.setraw(sys.stdin.fileno())
+for label in ['first-approval', 'second-approval']:
+    rows = ['Requesting permission for:'] + ['    ' + label + ' line ' + str(i) for i in range(16)]
+    rows += ['Run this command?', '  1. Yes, run command'] + [''] * 8
+    rows += ['  4. No, cancel'] + [''] * 8
+    rows += ['  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command', 'esc to cancel']
+    os.write(1, ('\\x1b[2J\\x1b[H' + '\\r\\n'.join(rows)).encode())
+    with open(sys.argv[1], 'ab') as result: result.write(os.read(0, 1))
+os.write(1, ('\\x1b[2J\\x1b[H─────\\r\\n>\\r\\n─────\\r\\n● [14:49:57] fixture task running\\r\\n─────\\r\\n? for shortcuts   accept-edits · Gemini · low · 1 task(s) · /tasks').encode())
+signal.pause()
+`,
+    );
+    try {
+      expect(tm(['respawn-pane', '-k', '-t', pane, agy, agent, output]).code).toBe(0);
+      expect(await waitForScreen(pane, 'first-approval')).toBe(true);
+      expect(
+        tm([
+          'new-session',
+          '-d',
+          '-s',
+          monitor,
+          '-x',
+          '120',
+          '-y',
+          '60',
+          '/usr/bin/env',
+          `TMUX=${tmuxEnv}`,
+          `XDG_CONFIG_HOME=${configDir}`,
+          'FLEET_THEME=dark',
+          BIN,
+        ]).code,
+      ).toBe(0);
+      expect(await waitForScreen(monitor, 'first-approval')).toBe(true);
+      expect(tm(['send-keys', '-t', monitor, 'y']).code).toBe(0);
+      await expectInput(output, '1');
+      expect(await waitForScreen(monitor, 'second-approval')).toBe(true);
+      expect(tm(['send-keys', '-t', monitor, 'n']).code).toBe(0);
+      await expectInput(output, '14');
+      expect(await waitForScreen(monitor, '? for shortcuts')).toBe(true);
+      expect(tm(['send-keys', '-t', monitor, 'i']).code).toBe(0);
+      expect(await waitForScreen(monitor, '● LIVE')).toBe(true);
+      expect(tm(['resize-window', '-t', monitor, '-x', '46', '-y', '60']).code).toBe(0);
+      const deadline = Date.now() + 3000;
+      const titleRow = () => tmOut(['capture-pane', '-p', '-t', monitor]).split('\n')[2] ?? '';
+      while (!titleRow().includes('● LIVE') && Date.now() < deadline) await sleep(40);
+      expect(titleRow()).toContain('● LIVE');
+      expect(readFileSync(output, 'utf8')).toBe('14');
+    } finally {
+      tm(['kill-session', '-t', monitor]);
+      tm(['kill-session', '-t', name]);
+    }
+  }, 15000);
   test('concurrent preview and scan captures never share another pane’s buffer', async () => {
     const a = newSession();
     const b = newSession();
