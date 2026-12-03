@@ -118,6 +118,27 @@ describe('Antigravity CLI discovery', () => {
     const picker = ['Switch Model', '> Gemini', '  ↑/↓ Navigate · enter Confirm', 'Gemini · low'];
     expect(detectFromPaneContent(picker, manifest).status).toBe(AgentStatus.BUSY);
   });
+
+  test('detects a full-height command card and resolves both shortcuts', () => {
+    const manifest = loadDetectionManifest('agy');
+    const frame = [
+      'Requesting permission for:',
+      ...Array.from({ length: 16 }, (_, i) => `    command line ${i}`),
+      'Run this command?',
+      '  1. Yes, run command',
+      ...Array.from({ length: 8 }, () => ''),
+      '  4. No, cancel',
+      ...Array.from({ length: 8 }, () => ''),
+      '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command',
+      busy,
+    ];
+    expect(frame.length).toBe(38);
+    expect(detectFromPaneContent(frame, manifest).status).toBe(AgentStatus.PERMIT);
+    expect(resolvePermitKeysFromLines(frame, manifest, 'approve', frame.join('\n'))).toEqual(['1']);
+    expect(resolvePermitKeysFromLines(frame, manifest, 'deny', frame.join('\n'))).toEqual(['4']);
+    expect(detectFromPaneContent([...frame, '>', idle], manifest).status).toBe(AgentStatus.IDLE);
+    expect(() => resolvePermitKeysFromLines([...frame, '>', idle], manifest, 'approve', frame.join('\n'))).toThrow();
+  });
 });
 
 // 1. Built-in reproduction — an independent guard that CLAUDE_MANIFEST matches the

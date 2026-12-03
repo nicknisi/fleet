@@ -8,6 +8,7 @@ import {
 } from './preview.ts';
 import { AgentStatus, type AgentState } from '../state/types.ts';
 import { disableColors } from '../terminal/colors.ts';
+import { visibleLength } from '../terminal/ansi.ts';
 
 disableColors();
 const makeState = (status: AgentStatus): AgentState => ({
@@ -52,6 +53,18 @@ describe('previewActions', () => {
       renderPreviewWithCursor(makeState(AgentStatus.QUESTION), 80, 6, true, 0, snapshot(null), tag).lines[0];
     expect(live()).toContain('● LIVE');
     expect(live('ANSWER')).toContain('● ANSWER');
+  });
+  test('narrow titles keep their input mode when background work or long names do not fit', () => {
+    for (const tag of ['LIVE', 'ANSWER'] as const) {
+      for (const name of ['foo', '長い会話の名前'.repeat(10)]) {
+        const state = { ...makeState(AgentStatus.IDLE), session: name, window: name, backgroundTaskCount: 1 };
+        const header = renderPreviewWithCursor(state, 28, 6, true, 0, snapshot(null), tag).lines[0]!;
+        expect(header).toContain(`● ${tag}`);
+        expect(visibleLength(header)).toBeLessThanOrEqual(28);
+      }
+    }
+    const state = { ...makeState(AgentStatus.IDLE), backgroundTaskCount: 1 };
+    expect(renderPreview(state, 100, 6, true)[0]).toContain('⧖1 background');
   });
   test('DONE shows passthrough and send', () => {
     expect(previewActions(makeState(AgentStatus.DONE))).toContain('passthrough');

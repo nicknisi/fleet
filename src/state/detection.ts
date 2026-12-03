@@ -507,7 +507,9 @@ const AGY_FOOTER_END = '(?:[ \\t][^\\n]*)?(?:\\n[ \\t]*)*$';
 const AGY_CANCEL_FOOTER = 'esc to cancel' + AGY_FOOTER_END;
 const AGY_MANIFEST: DetectionManifest = {
   agent: 'agy',
-  linesFromBottom: 24,
+  // Wrapped command cards can occupy 38 rows. Use the existing 50-row capture
+  // so the command header and the live footer remain in the same window.
+  linesFromBottom: 50,
   promptMarker: '',
   rules: [
     {
