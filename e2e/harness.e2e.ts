@@ -21,6 +21,8 @@ import {
   existsSync,
   rmSync,
   realpathSync,
+  copyFileSync,
+  symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -388,6 +390,87 @@ suite('send', () => {
     expect(r.code).toBe(1);
     expect(r.stderr).toContain('No agents found');
   });
+
+  test('Antigravity CLI discovery refuses --force on modal screen, accepts idle composer, and supports long-card shortcuts + narrow LIVE preview', async () => {
+    const { name, pane } = newSession();
+    const monitor = `${name}-monitor`;
+    const agyDir = join(root, `${name}-agy`);
+    const agy = join(agyDir, 'agy');
+    const agent = join(root, `${name}-approval.py`);
+    const output = join(root, `${name}-approval-keys`);
+    const python = Bun.spawnSync([
+      'python3',
+      '-c',
+      'import os, sys; print(os.path.realpath(sys.executable)); print(sys.prefix)',
+    ]);
+    expect(python.exitCode).toBe(0);
+    const [pythonExe, pythonHome] = python.stdout.toString().trim().split('\n');
+    mkdirSync(agyDir);
+    if (process.platform === 'darwin') copyFileSync(pythonExe!, agy);
+    else symlinkSync(pythonExe!, agy);
+    writeFileSync(output, '');
+    writeFileSync(
+      agent,
+      `import os, signal, sys, tty
+tty.setraw(sys.stdin.fileno())
+for label in ['first-approval', 'second-approval']:
+    rows = ['Requesting permission for:'] + ['    ' + label + ' line ' + str(i) for i in range(16)]
+    rows += ['Run this command?', '  1. Yes, run command'] + [''] * 8
+    rows += ['  4. No, cancel'] + [''] * 8
+    rows += ['  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command', 'esc to cancel']
+    os.write(1, ('\\x1b[2J\\x1b[H' + '\\r\\n'.join(rows)).encode())
+    with open(sys.argv[1], 'ab') as result: result.write(os.read(0, 1))
+os.write(1, ('\\x1b[2J\\x1b[H─────\\r\\n>\\r\\n─────\\r\\n● [14:49:57] fixture task running\\r\\n─────\\r\\n? for shortcuts   accept-edits · Gemini · low · 1 task(s) · /tasks').encode())
+signal.pause()
+`,
+    );
+    try {
+      const respawnArgs =
+        process.platform === 'darwin'
+          ? ['respawn-pane', '-k', '-t', pane, '-e', `PYTHONHOME=${pythonHome!}`, agy, agent, output]
+          : ['respawn-pane', '-k', '-t', pane, agy, agent, output];
+      expect(tm(respawnArgs).code).toBe(0);
+      expect(await waitForScreen(pane, 'first-approval')).toBe(true);
+      // Refuses --force on a non-idle Antigravity modal screen.
+      const refused = fleet(['send', name, 'unsafe-modal-input', '--force']);
+      expect(refused.code).toBe(1);
+      expect(
+        tm([
+          'new-session',
+          '-d',
+          '-s',
+          monitor,
+          '-x',
+          '120',
+          '-y',
+          '60',
+          '/usr/bin/env',
+          `TMUX=${tmuxEnv}`,
+          `XDG_CONFIG_HOME=${configDir}`,
+          'FLEET_THEME=dark',
+          BIN,
+        ]).code,
+      ).toBe(0);
+      expect(await waitForScreen(monitor, 'first-approval')).toBe(true);
+      expect(tm(['send-keys', '-t', monitor, 'y']).code).toBe(0);
+      await expectInput(output, '1');
+      expect(await waitForScreen(monitor, 'second-approval')).toBe(true);
+      expect(tm(['send-keys', '-t', monitor, 'n']).code).toBe(0);
+      await expectInput(output, '14');
+      expect(await waitForScreen(monitor, '? for shortcuts')).toBe(true);
+      expect(tm(['send-keys', '-t', monitor, 'i']).code).toBe(0);
+      expect(await waitForScreen(monitor, '● LIVE')).toBe(true);
+      expect(tm(['resize-window', '-t', monitor, '-x', '46', '-y', '60']).code).toBe(0);
+      const deadline = Date.now() + 3000;
+      const titleRow = () => tmOut(['capture-pane', '-p', '-t', monitor]).split('\n')[2] ?? '';
+      while (!titleRow().includes('● LIVE') && Date.now() < deadline) await sleep(40);
+      expect(titleRow()).toContain('● LIVE');
+      expect(readFileSync(output, 'utf8')).toBe('14');
+    } finally {
+      tm(['kill-session', '-t', monitor]);
+      tm(['kill-session', '-t', name]);
+    }
+  }, 15000);
 });
 
 suite('prompt submission', () => {

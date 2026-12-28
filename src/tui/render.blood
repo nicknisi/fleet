@@ -2,6 +2,16 @@ namespace fleet.tui
 
 priv const SYNC_BEGIN: str = "\x1b[?2026h"
 priv const SYNC_END: str = "\x1b[?2026l"
+priv const WRAP_OFF: str = "\x1b[?7l"
+priv const WRAP_ON: str = "\x1b[?7h"
+
+priv fn push_line(mut out: std.bytes.Bytes, line: str, newline: bool) {
+    // With wrap disabled, a full row leaves the cursor in its last cell.
+    // Erase before drawing so that cell and its glyph are preserved.
+    out.push_str("\x1b[K")
+    out.push_str(line)
+    if newline { out.push_str("\r\n") }
+}
 
 pub fn render_at(
     app: TuiApp,
@@ -15,17 +25,19 @@ pub fn render_at(
 
     out.push_str(SYNC_BEGIN)
     out.push_str("\x1b[?25l\x1b[H")
+    out.push_str(WRAP_OFF)
 
     if cols < 20u64 || rows < 6u64 {
-        out.push_str("${c.gray()}Terminal too small${c.reset()}\x1b[K\x1b[?25l")
+        push_line(mut out, "${c.gray()}Terminal too small${c.reset()}", false)
+        out.push_str(WRAP_ON)
+        out.push_str("\x1b[?25l")
         out.push_str(SYNC_END)
         return out.to_str() ?? ""
     }
 
     let header_lines = render_header(app, cols, c)
     for hl in header_lines {
-        out.push_str(hl)
-        out.push_str("\x1b[K\r\n")
+        push_line(mut out, hl, true)
     }
 
     let footer_raw = render_footer(app, cols, c)
@@ -67,20 +79,17 @@ pub fn render_at(
             render_help(c)
         }
         for i in 0u64..content_rows {
-            if i < overlay.len() {
-                out.push_str(fleet.terminal.truncate_ansi(overlay[i], cols))
-            }
-            out.push_str("\x1b[K\r\n")
+            let l = if i < overlay.len() { fleet.terminal.truncate_ansi(overlay[i], cols) } else { "" }
+            push_line(mut out, l, true)
             lines_written += 1u64
         }
     } else if modal_lines is .Some(ml) {
         if content_rows > 0u64 {
-            out.push_str("\x1b[K\r\n")
+            push_line(mut out, "", true)
             lines_written += 1u64
             let limit = std.num.min(content_rows - 1u64, ml.len())
             for i in 0u64..limit {
-                out.push_str(fleet.terminal.truncate_ansi(ml[i], cols))
-                out.push_str("\x1b[K\r\n")
+                push_line(mut out, fleet.terminal.truncate_ansi(ml[i], cols), true)
                 lines_written += 1u64
             }
         }
@@ -91,7 +100,7 @@ pub fn render_at(
         let preview_w = if cols > list_w + 1u64 { cols - list_w - 1u64 } else { 0u64 }
 
         if content_rows > 0u64 {
-            out.push_str("\x1b[K\r\n")
+            push_line(mut out, "", true)
             lines_written += 1u64
             let split_rows = content_rows - 1u64
             let session_lines = render_session_list(app, split_rows, list_w, now_secs, c)
@@ -128,6 +137,7 @@ pub fn render_at(
             for row in 0u64..split_rows {
                 let sline = if row < session_lines.len() { session_lines[row] } else { "" }
                 let pline = if row < prev.lines.len() { prev.lines[row] } else { "" }
+                out.push_str("\x1b[K")
                 out.push_str(sline)
                 let svis = fleet.terminal.visible_length(sline)
                 if svis < list_w {
@@ -137,24 +147,23 @@ pub fn render_at(
                 }
                 out.push_str(divider)
                 out.push_str(pline)
-                out.push_str("\x1b[0m\x1b[K\r\n")
+                out.push_str("\x1b[0m\r\n")
                 lines_written += 1u64
             }
         }
     } else if content_rows > 0u64 {
-        out.push_str("\x1b[K\r\n")
+        push_line(mut out, "", true)
         lines_written += 1u64
         let session_lines = render_session_list(app, content_rows - 1u64, cols, now_secs, c)
         for line in session_lines {
             if lines_written >= content_rows { break }
-            out.push_str(line)
-            out.push_str("\x1b[K\r\n")
+            push_line(mut out, line, true)
             lines_written += 1u64
         }
     }
 
     while lines_written < content_rows {
-        out.push_str("\x1b[K\r\n")
+        push_line(mut out, "", true)
         lines_written += 1u64
     }
 
@@ -162,10 +171,10 @@ pub fn render_at(
     for i in 0u64..footer_lines.len() {
         let row_num = footer_start + i
         out.push_str("\x1b[$row_num;1H")
-        out.push_str(footer_lines[i])
-        out.push_str("\x1b[K")
+        push_line(mut out, footer_lines[i], false)
     }
 
+    out.push_str(WRAP_ON)
     if cursor_line is .Some(cl) && cursor_col is .Some(cc) {
         out.push_str("\x1b[$cl;${cc}H\x1b[?25h")
     } else {

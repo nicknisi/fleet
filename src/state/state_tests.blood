@@ -372,3 +372,111 @@ test "unhooked Codex 0.154 idle decorations do not read as working" {
     let permit_lines = "press enter to confirm or esc to cancel$composer".split("\n")
     assert detect_from_pane_content(permit_lines.view_of(), xm).status == .Some(.Permit)
 }
+
+test "OPENCODE_MANIFEST routes native question controls to QUESTION and preserves legacy PERMIT" {
+    provide { std.sys.Host } {
+        let om = opencode_manifest()
+        let qtext = std.sys.Fs.read_text("src/state/fixtures/opencode-question.txt")?
+        let captured = qtext.split("\n")
+        let res = detect_from_pane_content(captured.view_of(), om)
+        assert res.status == .Some(.Question) && res.rule_id == .Some("question.native-footer")
+
+        let with_earlier: Vec<str> = ["△ Permission required in earlier output"]
+        for l in captured { with_earlier.push(l.clone()) }
+        assert detect_from_pane_content(with_earlier.view_of(), om).status == .Some(.Question)
+
+        assert detect_from_pane_content(["  ┃  ↑↓ select  enter submit  esc dismiss"], om).status == .Some(.Question)
+        assert detect_from_pane_content(["  ┃  ↑↓ select  enter toggle  esc dismiss"], om).status == .Some(.Question)
+        assert detect_from_pane_content(["  ┃  ⇆ tab  enter submit  esc dismiss"], om).status == .Some(.Question)
+
+        // Stale question footers followed by another line must not match
+        assert detect_from_pane_content(["  ┃ ⇆ tab  ↑↓ select  enter confirm  esc dismiss", "Toast: updated"], om).status.is_none()
+        assert detect_from_pane_content(["  ┃ ↑↓ select  enter submit  esc dismiss", "────────"], om).status.is_none()
+
+        // Legacy permission footer stays PERMIT even with a trailing toast
+        let toast_permit = detect_from_pane_content(["  ↑↓ select · enter confirm · esc dismiss", "Toast: updated"], om)
+        assert toast_permit.status == .Some(.Permit) && toast_permit.rule_id == .Some("permit.dismiss-confirm")
+    }
+}
+
+test "Antigravity CLI manifest, background tasks, and preview-checked permit keys" {
+    let manifest = agy_manifest()
+    let busy = "esc to cancel                         accept-edits · Gemini · low"
+    let idle = "? for shortcuts                       accept-edits · Gemini · low"
+
+    assert detect_from_pane_content(["⣷  Generating...", ">", busy.clone(), ""], manifest).status == .Some(.Busy)
+    assert detect_from_pane_content(["⣷  Generating...", busy.clone(), ">", idle.clone()], manifest).status == .Some(.Idle)
+    assert detect_from_pane_content(["Switch Model", "Search:"], manifest).status == .Some(.Busy)
+    assert detect_from_pane_content(["$ "], manifest).status == .Some(.Busy)
+
+    // Background task panel counts only running rows above the live footer
+    let running = "  \x1b[33m●\x1b[39m [14:49:57] start fixture \x1b[33mrunning\x1b[39m"
+    let completed = "  ● [14:49:00] finished fixture completed"
+    let bg_frame = [running.clone(), "─────", ">", "─────", completed.clone(), running, "─────", "$idle · 2 task(s) · /tasks"]
+    assert antigravity_background_task_count(bg_frame) == 1u64
+    assert detect_from_pane_content(bg_frame, manifest).status == .Some(.Idle)
+    let failed_frame = ["  ● [14:49:00] finished fixture failed", "─────", ">", "─────", completed, "  ● [14:49:57] start fixture failed", "─────", "$idle · 2 task(s) · /tasks"]
+    assert antigravity_background_task_count(failed_frame) == 0u64
+
+    // Permission card requires matching preview and resolves to 1 / 4
+    let perm = [
+        "Requesting permission for:",
+        "   printf first-command",
+        "",
+        "Run this command?",
+        "  1. Yes, run command",
+        "> 2. Yes, and always allow in this conversation",
+        "  3. Yes, and always allow (Persist to settings.json)",
+        "  4. No, cancel",
+        "",
+        "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+        busy.clone(),
+    ]
+    let perm_vec: Vec<str> = []
+    for r in perm { perm_vec.push(r.clone()) }
+    let perm_preview = std.text.join(perm_vec, "\n")
+    assert detect_from_pane_content(perm, manifest).status == .Some(.Permit)
+    let approve = resolve_permit_keys_from_lines(perm, manifest, .Approve, .Some(perm_preview.clone()))?
+    let deny = resolve_permit_keys_from_lines(perm, manifest, .Deny, .Some(perm_preview.clone()))?
+    assert approve.len() == 1u64 && approve[0u64] == "1"
+    assert deny.len() == 1u64 && deny[0u64] == "4"
+
+    let missing_preview = try {
+        let _ = resolve_permit_keys_from_lines(perm, manifest, .Approve, .None)?
+        ""
+    } catch {
+        PermitError { message } => message
+    }
+    assert missing_preview.contains("Antigravity permission preview changed")
+
+    // Native question vs picker
+    let q_frame = [
+        "Question 1/2: Which option?",
+        "",
+        "> 1. Blue",
+        "  2. Green",
+        "  3. Write-in...",
+        "",
+        "  ↑/↓ Navigate · enter Select · esc Skip",
+        busy.clone(),
+    ]
+    assert detect_from_pane_content(q_frame, manifest).status == .Some(.Question)
+    let picker = ["Switch Model", "> Gemini", "  ↑/↓ Navigate · enter Confirm", "Gemini · low"]
+    assert detect_from_pane_content(picker, manifest).status == .Some(.Busy)
+
+    // Full 38-row command card still fits within lines_from_bottom = 50
+    let big: Vec<str> = ["Requesting permission for:"]
+    for i in 0u64..16u64 { big.push("    command line $i") }
+    big.push("Run this command?")
+    big.push("  1. Yes, run command")
+    for _ in 0u64..8u64 { big.push("") }
+    big.push("  4. No, cancel")
+    for _ in 0u64..8u64 { big.push("") }
+    big.push("  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command")
+    big.push(busy)
+    assert big.len() == 38u64
+    assert detect_from_pane_content(big.view_of(), manifest).status == .Some(.Permit)
+    let big_preview = std.text.join(big.clone(), "\n")
+    let big_approve = resolve_permit_keys_from_lines(big.view_of(), manifest, .Approve, .Some(big_preview))?
+    assert big_approve.len() == 1u64 && big_approve[0u64] == "1"
+}

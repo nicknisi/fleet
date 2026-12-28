@@ -17,18 +17,86 @@ priv fn make_send_buffer_name() -> str needs { std.sys.Process, std.sys.Random }
     "fleet-send-$pid-$id"
 }
 
-pub fn send_keys(pane_id: str, text: str) needs { std.sys.Env, std.sys.Process, std.sys.Random } fails { TmuxError } {
+priv fn shell_quote_arg(arg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 2u64)
+    out.push_byte(0x27u8)
+    for i in 0u64..arg.len() {
+        let b = arg.byte(i)
+        if b == 0x27u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x27u8)
+    out.to_str() ?? "''"
+}
+
+priv fn send_pane_input(
+    pane_id: str,
+    args: [str],
+    label: str,
+    expected_pid: Option<u64>,
+    expected_command: Option<str>,
+) needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
+    if expected_pid.is_none() && expected_command.is_none() {
+        let _ = tmux_or_throw(args, label)?
+        return
+    }
+    let .Some(pid) = expected_pid else {
+        fail TmuxError { message: "Invalid pane input target" }
+    }
+    if !valid_pane_id(pane_id) || pid == 0u64 {
+        fail TmuxError { message: "Invalid pane input target" }
+    }
+    let owner = "#{==:#{pane_pid},$pid}"
+    let quoted: Vec<str> = []
+    for a in args { quoted.push(shell_quote_arg(a)) }
+    let command = std.text.join(quoted, " ")
+    let .Some(ec) = expected_command else {
+        let _ = tmux_or_throw(["if-shell", "-F", "-t", pane_id.clone(), owner, command], label)?
+        return
+    }
+    let condition = "#{&&:$owner,#{==:#{pane_current_command},$ec}}"
+    let rejected = "Antigravity no longer owns the pane input"
+    let output = tmux_or_throw(
+        ["if-shell", "-F", "-t", pane_id.clone(), condition, command, "display-message -p '$rejected'"],
+        label,
+    )?
+    if output.trim() == rejected {
+        fail TmuxError { message: rejected }
+    }
+}
+
+pub fn send_keys_guarded(
+    pane_id: str,
+    text: str,
+    expected_pid: Option<u64>,
+    expected_command: Option<str>,
+) needs { std.sys.Env, std.sys.Process, std.sys.Random } fails { TmuxError } {
     let lines = text.split("\n")
     for i in 0u64..lines.len() {
         if i > 0u64 {
-            let _ = tmux_or_throw(["send-keys", "-t", pane_id.clone(), "M-Enter"], "send-keys M-Enter failed")?
+            send_pane_input(
+                pane_id,
+                ["send-keys", "-t", pane_id.clone(), "M-Enter"],
+                "send-keys M-Enter failed",
+                expected_pid,
+                expected_command,
+            )?
         }
         let line = lines[i]
         if line.is_empty() { continue }
         let buffer = make_send_buffer_name()
         let err: Option<TmuxError> = try {
             let _ = tmux_or_throw_with_input(["load-buffer", "-b", buffer.clone(), "-"], "load-buffer failed", line)?
-            let _ = tmux_or_throw(["paste-buffer", "-p", "-d", "-b", buffer.clone(), "-t", pane_id.clone()], "paste-buffer failed")?
+            send_pane_input(
+                pane_id,
+                ["paste-buffer", "-p", "-d", "-b", buffer.clone(), "-t", pane_id.clone()],
+                "paste-buffer failed",
+                expected_pid,
+                expected_command,
+            )?
             .None
         } catch {
             e => .Some(e)
@@ -39,13 +107,38 @@ pub fn send_keys(pane_id: str, text: str) needs { std.sys.Env, std.sys.Process, 
             fail e
         }
     }
-    let _ = tmux_or_throw(["send-keys", "-t", pane_id.clone(), "Enter"], "send-keys Enter failed")?
+    send_pane_input(
+        pane_id,
+        ["send-keys", "-t", pane_id.clone(), "Enter"],
+        "send-keys Enter failed",
+        expected_pid,
+        expected_command,
+    )?
+}
+
+pub fn send_keys(pane_id: str, text: str) needs { std.sys.Env, std.sys.Process, std.sys.Random } fails { TmuxError } {
+    send_keys_guarded(pane_id, text, .None, .None)?
+}
+
+pub fn send_key_names_guarded(
+    pane_id: str,
+    keys: [str],
+    expected_pid: Option<u64>,
+    expected_command: Option<str>,
+) needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
+    for key in keys {
+        send_pane_input(
+            pane_id,
+            ["send-keys", "-t", pane_id.clone(), "--", key.clone()],
+            "send-keys named key failed",
+            expected_pid,
+            expected_command,
+        )?
+    }
 }
 
 pub fn send_key_names(pane_id: str, keys: [str]) needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
-    for key in keys {
-        let _ = tmux_or_throw(["send-keys", "-t", pane_id.clone(), "--", key.clone()], "send-keys named key failed")?
-    }
+    send_key_names_guarded(pane_id, keys, .None, .None)?
 }
 
 priv fn arrow_name(b: u8) -> Option<str> {
@@ -82,27 +175,12 @@ priv fn hex_byte_lower(b: u8) -> str {
     out.to_str() ?? "00"
 }
 
-priv fn send_raw_batch(
+pub fn send_raw_key_guarded(
     pane_id: str,
-    args: Vec<str>,
-    label: str,
+    data: [u8],
     expected_pid: Option<u64>,
+    expected_command: Option<str>,
 ) needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
-    let .Some(pid) = expected_pid else {
-        let _ = tmux_or_throw(args.view_of(), label)?
-        return
-    }
-    if !valid_pane_id(pane_id) || pid == 0u64 {
-        fail TmuxError { message: "Invalid passthrough target" }
-    }
-    let joined = std.text.join(args, " ")
-    let _ = tmux_or_throw(
-        ["if-shell", "-F", "-t", pane_id.clone(), "#{==:#{pane_pid},$pid}", joined],
-        label,
-    )?
-}
-
-pub fn send_raw_key(pane_id: str, data: [u8], expected_pid: Option<u64>) needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
     let n = data.len()
     let offset: u64 = 0u64
     while offset < n {
@@ -133,7 +211,7 @@ pub fn send_raw_key(pane_id: str, data: [u8], expected_pid: Option<u64>) needs {
         for k in keys {
             args.push(k.clone())
         }
-        send_raw_batch(pane_id, args, "send-keys named keys failed", expected_pid)?
+        send_pane_input(pane_id, args.view_of(), "send-keys named keys failed", expected_pid, expected_command)?
     }
 
     while offset < n {
@@ -142,7 +220,11 @@ pub fn send_raw_key(pane_id: str, data: [u8], expected_pid: Option<u64>) needs {
         for i in offset..end {
             args.push(hex_byte_lower(data[i]))
         }
-        send_raw_batch(pane_id, args, "send-keys raw bytes failed", expected_pid)?
+        send_pane_input(pane_id, args.view_of(), "send-keys raw bytes failed", expected_pid, expected_command)?
         offset = end
     }
+}
+
+pub fn send_raw_key(pane_id: str, data: [u8], expected_pid: Option<u64>) needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
+    send_raw_key_guarded(pane_id, data, expected_pid, .None)?
 }

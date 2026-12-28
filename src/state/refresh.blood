@@ -45,12 +45,19 @@ pub fn discovered_decision(
     }
 }
 
+@derive(Copy, Eq, Show)
+pub struct BgTaskEntry {
+    pub pane_pid: u64,
+    pub count: u64,
+}
+
 pub struct RefreshEngine {
     pub git_cache: Map<str, Option<GitMetadata>>,
     pub git_updated_at_ms: i64,
     pub port_cache: Map<str, Vec<u64>>,
     pub scrape_cache: Map<str, Option<AgentStatus>>,
     pub scrape_rule_cache: Map<str, Option<str>>,
+    pub background_tasks_by_pane: Map<str, BgTaskEntry>,
     pub scrape_cache_ts: i64,
     pub discovery_cache: Map<str, fleet.agents.DiscoveredAgent>,
     pub discovery_last_working: Map<str, u64>,
@@ -66,6 +73,7 @@ pub fn RefreshEngine.new() -> RefreshEngine {
         port_cache: Map.new(),
         scrape_cache: Map.new(),
         scrape_rule_cache: Map.new(),
+        background_tasks_by_pane: Map.new(),
         scrape_cache_ts: 0i64,
         discovery_cache: Map.new(),
         discovery_last_working: Map.new(),
@@ -145,6 +153,7 @@ priv fn apply_slow_caches(
 
     let new_scrape: Map<str, Option<AgentStatus>> = Map.new()
     let new_rules: Map<str, Option<str>> = Map.new()
+    let new_bg: Map<str, BgTaskEntry> = Map.new()
     for p in panes {
         let .Some(lines) = capture_cache.get_view(p.pane_id) else {
             new_scrape.insert(p.pane_id.clone(), .None)
@@ -158,6 +167,12 @@ priv fn apply_slow_caches(
                 .None => "claude",
             },
         }
+        if agent == "agy" {
+            let count = antigravity_background_task_count(lines.view_of())
+            if count > 0u64 {
+                new_bg.insert(p.pane_id.clone(), BgTaskEntry { pane_pid: p.pane_pid, count })
+            }
+        }
         let manifest = load_detection_manifest(agent)
         let detected = detect_from_pane_content(lines.view_of(), manifest)
         new_scrape.insert(p.pane_id.clone(), detected.status)
@@ -165,6 +180,7 @@ priv fn apply_slow_caches(
     }
     eng.scrape_cache = move new_scrape
     eng.scrape_rule_cache = move new_rules
+    eng.background_tasks_by_pane = move new_bg
     eng.scrape_cache_ts = std.sys.Clock.wall().ns / 1_000_000_000i64
 
     fleet.agents.prune_done_tracking(mut eng.discovery_done, live_disc)
@@ -398,7 +414,17 @@ pub fn RefreshEngine.refresh_states_with(
             .None => .None,
         }
 
+        let bg_count: Option<u64> = if agent_type == "agy" {
+            match eng.background_tasks_by_pane.lookup(pane.pane_id) {
+                .Some(entry) if entry.pane_pid == pane.pane_pid => .Some(entry.count),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+
         states.push(AgentState {
+            background_task_count: bg_count,
             pane_id: pane.pane_id.clone(),
             pane_num: pane.pane_num,
             pane_pid: .Some(pane.pane_pid),
@@ -670,6 +696,19 @@ pub fn RefreshEngine.refresh_action_state(
     }
     if current.pane_pid != target.pane_pid || current.agent_type != target.agent_type {
         fail ActionVerifyError { message: "Target ${target.pane_id} disappeared or changed" }
+    }
+    if current.agent_type == "agy" {
+        let cur_cmd = try {
+            fleet.tmux.tmux_or_throw(
+                ["display-message", "-p", "-t", target.pane_id.clone(), "#{pane_current_command}"],
+                "Cannot verify Antigravity",
+            )?
+        } catch {
+            fleet.tmux.TmuxError { message } => fail ActionVerifyError { message }
+        }
+        if cur_cmd.trim() != "agy" {
+            fail ActionVerifyError { message: "Antigravity no longer owns the pane input" }
+        }
     }
 
     let raw_cap = try {

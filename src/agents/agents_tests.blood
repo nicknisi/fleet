@@ -110,3 +110,32 @@ test "parse_discovery_config handles defaults and overrides" {
     let off = parse_discovery_config(.Some("off"), .Some("/bin/myagent, custom"), .Some("5"))
     assert !off.enabled && off.idle_secs == 5u64 && off.allowlist.contains("myagent") && off.allowlist.contains("custom")
 }
+
+test "discover foreground Antigravity only and ignore screen braille glyphs" {
+    let ps = [
+        "100 1 100 101 zsh",
+        "101 100 101 101 /usr/local/bin/agy",
+        "200 1 200 200 bash",
+        "201 200 201 200 agy",
+        "202 200 202 -1 agy",
+    ]
+    let pane_pids: Map<u64, str> = Map.new()
+    pane_pids.insert(100u64, "%1")
+    pane_pids.insert(200u64, "%2")
+    let caps: Map<str, str> = Map.new()
+    caps.insert("%1", "> pasted glyph ⠋")
+    let scan = discover_agents(
+        ps,
+        pane_pids,
+        caps,
+        DiscoveryOpts {
+            allowlist: default_allowlist(),
+            idle_secs: 3u64,
+            now: 100u64,
+            last_working: Map.new(),
+        },
+    )
+    assert scan.agents.len() == 1u64
+    assert scan.agents[0u64] == DiscoveredAgent { pane_id: "%1", agent_type: "agy", working: false }
+    assert scan.last_working.len() == 0u64
+}

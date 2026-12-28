@@ -36,7 +36,11 @@ pub fn handle_send_input(
                 return
             }
             try {
-                fleet.tmux.send_keys(target.pane_id, app.send_buffer)?
+                if verified.agent_type == "agy" {
+                    fleet.tmux.send_keys_guarded(verified.pane_id, app.send_buffer, verified.pane_pid, .Some("agy"))?
+                } else {
+                    fleet.tmux.send_keys(target.pane_id, app.send_buffer)?
+                }
                 app.exit_send()
             } catch {
                 fleet.tmux.TmuxError { message } => {
@@ -90,8 +94,9 @@ pub fn handle_passthrough_input(mut app: TuiApp, data: [u8]) needs { std.sys.Env
         app.action_error = .Some("Passthrough target disappeared or changed")
         return
     }
+    let expected_cmd: Option<str> = if target.agent_type == "agy" { .Some("agy") } else { .None }
     try {
-        fleet.tmux.send_raw_key(target.pane_id, data, target.pane_pid)?
+        fleet.tmux.send_raw_key_guarded(target.pane_id, data, target.pane_pid, expected_cmd)?
     } catch {
         fleet.tmux.TmuxError { message } => {
             app.exit_passthrough()
@@ -104,7 +109,7 @@ pub fn try_enter_answer(mut app: TuiApp) -> bool needs { std.sys.Env, std.sys.Pr
     if app.mode == .Send && !app.send_buffer.is_empty() { return false }
     let target = if app.mode == .Send { app.action_state() } else { app.selected_state() }
     let .Some(t) = target else { return false }
-    if t.agent_type != "claude" && t.agent_type != "codex" { return false }
+    if !supports_question_answer(t.agent_type) { return false }
 
     let lines = try { fleet.tmux.capture_pane(t.pane_id, ANSWER_CAPTURE_LINES)? } catch {
         fleet.tmux.TmuxError { message } => {
@@ -138,8 +143,8 @@ pub fn try_enter_answer(mut app: TuiApp) -> bool needs { std.sys.Env, std.sys.Pr
     true
 }
 
-pub fn refresh_answer(mut app: TuiApp, lines: [str], now_ms: i64) {
-    if app.mode != .Answer { return }
+pub fn refresh_answer_epoch(mut app: TuiApp, lines: [str], now_ms: i64, epoch: u64) {
+    if app.mode != .Answer || epoch != app.answer_epoch { return }
     let target = app.action_state()
     let kind: Option<QuestionKind> = match target {
         .Some(t) => question_kind(t.agent_type, lines),
@@ -147,10 +152,22 @@ pub fn refresh_answer(mut app: TuiApp, lines: [str], now_ms: i64) {
     }
     if kind == .Some(.Form) {
         app.answer_opening_at_ms = .None
+        app.answer_redraw_at_ms = .None
         return
     }
     if target.is_some() {
         if app.answer_opening_at_ms is .Some(opened) && (now_ms - opened) < 3000i64 {
+            return
+        }
+    }
+    // Between Codex questions the panel can temporarily disappear or collapse.
+    // Keep ownership briefly without forwarding input; one fixed deadline also
+    // returns to Fleet when the last question has closed.
+    if target is .Some(t) && t.agent_type == "codex" && app.answer_opening_at_ms.is_none() {
+        if app.answer_redraw_at_ms.is_none() {
+            app.answer_redraw_at_ms = .Some(now_ms)
+        }
+        if app.answer_redraw_at_ms is .Some(rd) && (now_ms - rd) < 1000i64 {
             return
         }
     }
@@ -159,6 +176,11 @@ pub fn refresh_answer(mut app: TuiApp, lines: [str], now_ms: i64) {
     if timed_out {
         app.action_error = .Some("Question did not open; try S again")
     }
+}
+
+pub fn refresh_answer(mut app: TuiApp, lines: [str], now_ms: i64) {
+    let ep = app.answer_epoch
+    refresh_answer_epoch(mut app, lines, now_ms, ep)
 }
 
 pub fn handle_answer_input(mut app: TuiApp, data: [u8]) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -179,6 +201,7 @@ pub fn handle_answer_input(mut app: TuiApp, data: [u8]) needs { std.sys.Env, std
         app.action_error = .Some("Question target disappeared or changed")
         return
     }
+    app.answer_epoch += 1u64
     let lines = try { fleet.tmux.capture_pane(target.pane_id, ANSWER_CAPTURE_LINES)? } catch {
         fleet.tmux.TmuxError { message } => {
             app.exit_answer()
@@ -188,7 +211,7 @@ pub fn handle_answer_input(mut app: TuiApp, data: [u8]) needs { std.sys.Env, std
     }
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     refresh_answer(mut app, lines.view_of(), now_ms)
-    if app.mode != .Answer || app.answer_opening_at_ms.is_some() { return }
+    if app.mode != .Answer || question_kind(target.agent_type, lines.view_of()) != .Some(.Form) { return }
 
     let focus: CodexInputFocus = if target.agent_type == "codex" {
         let vis = try { fleet.tmux.pane_cursor_visible(target.pane_id)? } catch {

@@ -147,12 +147,23 @@ pub fn render_preview_with_cursor(
     let lines: Vec<str> = []
     let display = fleet.state.status_display(state.status)
 
+    let tasks = match state.background_task_count {
+        .Some(n) if n > 0u64 => " · ⧖$n background",
+        _ => "",
+    }
     let mode_tag = if passthrough { " ${c.cyan()}● $live_tag${c.reset()}" } else { "" }
     let name_info = match fleet.state.agent_session_name(state) {
         .Some(n) => " · $n",
         .None => "",
     }
-    let title = "${state_icon(state.status, frame, c)} ${fleet.state.where_label(state)} · ${to_ascii_upper(display.label)}$name_info$mode_tag"
+    let title = "${state_icon(state.status, frame, c)} ${fleet.state.where_label(state)} · ${to_ascii_upper(display.label)}$tasks$name_info"
+    let title_with_mode = if !mode_tag.is_empty() {
+        let mode_w = fleet.terminal.visible_length(mode_tag)
+        let title_budget = if width > mode_w { width - mode_w } else { 0u64 }
+        "${fleet.terminal.truncate_ansi(title, title_budget)}$mode_tag"
+    } else {
+        title
+    }
     let tool_info = match state.tool {
         .Some(t) => " · $t",
         .None => "",
@@ -164,7 +175,7 @@ pub fn render_preview_with_cursor(
     } else {
         ""
     }
-    lines.push(fleet.terminal.truncate_ansi("${c.bold()}$title${c.reset()}${c.gray()}$tool_info$port_info${c.reset()}", width))
+    lines.push(fleet.terminal.truncate_ansi("${c.bold()}$title_with_mode${c.reset()}${c.gray()}$tool_info$port_info${c.reset()}", width))
     lines.push("${c.gray()}${fleet.terminal.repeat_char("─", width)}${c.reset()}")
 
     let has_actions = !passthrough

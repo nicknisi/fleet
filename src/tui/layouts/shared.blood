@@ -23,9 +23,14 @@ pub struct LayoutLines {
 
 pub fn agent_row_label(state: fleet.state.AgentState, grouped: bool) -> str {
     let label = fleet.state.agent_session_name(state) ?? fleet.state.window_label(state)
-    if grouped { return label }
+    let tasks = match state.background_task_count {
+        .Some(n) if n > 0u64 => "[⧖$n] ",
+        _ => "",
+    }
+    if grouped { return "$tasks$label" }
     let session = fleet.state.session_display(state)
-    if label == state.session { session } else { "$session · $label" }
+    let core = if label == state.session { session } else { "$session · $label" }
+    "$tasks$core"
 }
 
 pub fn get_state_color(status: fleet.state.AgentStatus, c: fleet.terminal.ColorConfig) -> str {

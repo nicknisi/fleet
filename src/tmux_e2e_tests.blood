@@ -574,3 +574,48 @@ test "real tmux: verify_pane_state hook correction preserves ownership and ignor
         cleanup_tmux(sock, root)
     }
 }
+
+test "real tmux: Antigravity guarded send rejects input once agy exits back to shell" {
+    provide { std.sys.Host } {
+        if !has_tmux() { return }
+        let (root, sock, _pid, tmux_env) = start_private_tmux("fleet-blood-agy")
+        let patch = make_env_patch(tmux_env, root)
+        provide { std.sys.Env.Overlay(patch) } {
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "agysess", "-x", "100", "-y", "30"])
+            let pane = run_tmux_sock(sock, ["display-message", "-p", "-t", "agysess", "#{pane_id}"]).stdout.trim()
+            let pane_pid = std.num.parse_u64(
+                run_tmux_sock(sock, ["display-message", "-p", "-t", pane.clone(), "#{pane_pid}"]).stdout.trim(),
+            ) ?? 0u64
+            check(pane_pid > 0u64, "pane pid valid")
+
+            // While shell owns pane_pid (pane_current_command != agy), all guarded agy inputs must reject
+            let err_raw: Option<str> = try {
+                fleet.tmux.send_raw_key_guarded(pane, b"discard-raw", .Some(pane_pid), .Some("agy"))?
+                .None
+            } catch {
+                fleet.tmux.TmuxError { message } => .Some(message)
+            }
+            check(err_raw == .Some("Antigravity no longer owns the pane input"), "raw guarded rejects non-agy")
+
+            let err_names: Option<str> = try {
+                fleet.tmux.send_key_names_guarded(pane, ["4"], .Some(pane_pid), .Some("agy"))?
+                .None
+            } catch {
+                fleet.tmux.TmuxError { message } => .Some(message)
+            }
+            check(err_names == .Some("Antigravity no longer owns the pane input"), "key names guarded rejects non-agy")
+
+            let err_keys: Option<str> = try {
+                fleet.tmux.send_keys_guarded(pane, "discard-keys", .Some(pane_pid), .Some("agy"))?
+                .None
+            } catch {
+                fleet.tmux.TmuxError { message } => .Some(message)
+            }
+            check(err_keys == .Some("Antigravity no longer owns the pane input"), "send_keys guarded rejects non-agy")
+
+            let cap = run_tmux_sock(sock, ["capture-pane", "-p", "-t", pane]).stdout
+            check(!cap.contains("discard-raw") && !cap.contains("discard-keys"), "rejected bytes never delivered")
+        }
+        cleanup_tmux(sock, root)
+    }
+}

@@ -366,10 +366,16 @@ pub fn opencode_manifest() -> DetectionManifest {
         lines_from_bottom: 15u64,
         prompt_marker: "",
         rules: [
+            DetectionRule {
+                id: "question.native-footer",
+                pattern: "(?:^|\\n)[ \\t]*(?:[┃│][ \\t]*)?(?:⇆[ \\t]+tab[ \\t]+(?:↑↓[ \\t]+select[ \\t]+)?enter[ \\t]+(?:confirm|submit|toggle)|↑↓[ \\t]+select[ \\t]+enter[ \\t]+(?:submit|toggle))[ \\t]+esc[ \\t]+(?:dismiss|close)[ \\t]*(?:\\n[ \\t┃│]*)*$",
+                state: .Question,
+            },
             DetectionRule { id: "permit.required", pattern: "△ Permission required", state: .Permit },
             DetectionRule {
                 id: "permit.dismiss-confirm",
-                pattern: "esc dismiss.*(enter confirm|enter submit|enter toggle)|(enter confirm|enter submit|enter toggle).*esc dismiss",
+                pattern: "(?:^|\\n)[ \\t]*(?:[┃│][ \\t]*)?(?:↑↓[ \\t]+select[ \\t]+(?:·[ \\t]+)?)?(?:enter confirm[ \\t]+(?:·[ \\t]+)?esc dismiss|esc dismiss[ \\t]+(?:·[ \\t]+)?enter confirm)[ \\t]*$",
+                flags: .Some("m"),
                 state: .Permit,
             },
             DetectionRule {
@@ -404,12 +410,45 @@ pub fn pi_manifest() -> DetectionManifest {
     }
 }
 
+pub fn agy_manifest() -> DetectionManifest {
+    let nav = "[ \\t]*↑/↓ Navigate"
+    let gap = "(?:[ \\t]*\\n)*"
+    let footer_end = "(?:[ \\t][^\\n]*)?(?:\\n[ \\t]*)*$"
+    let cancel_footer = "esc to cancel$footer_end"
+    DetectionManifest {
+        agent: "agy",
+        lines_from_bottom: 50u64,
+        prompt_marker: "",
+        rules: [
+            DetectionRule {
+                id: "permit.run-command",
+                pattern: "(?:^|\\n)Requesting permission for:[ \\t]*\\n(?:[^\\n]*\\n){1,16}Run this command\\?[ \\t]*\\n[> \\t]*1\\. Yes, run command[ \\t]*\\n(?:[^\\n]*\\n){0,8}[> \\t]*4\\. No, cancel[ \\t]*\\n(?:[^\\n]*\\n){0,8}$nav · tab Amend · ctrl\\+g(?: edit/expand(?: command)?)?[ \\t]*\\n$cancel_footer",
+                state: .Permit,
+                approve_keys: .Some(["1"]),
+                deny_keys: .Some(["4"]),
+            },
+            DetectionRule {
+                id: "question.ask-question",
+                pattern: "(?:^|\\n)Question \\d+/\\d+:[^\\n]*\\n(?:[^\\n]*\\n)*[> \\t]*\\d+\\. Write-in\\.\\.\\.[ \\t]*\\n$gap(?:$nav[^\\n]* · esc Skip|(?:[^\\n]*\\n)*[ \\t]+enter Submit · esc Back)[ \\t]*\\n$cancel_footer",
+                state: .Question,
+            },
+            DetectionRule { id: "busy.cancel-footer", pattern: "(?:^|\\n)$cancel_footer", state: .Busy },
+            DetectionRule { id: "idle.composer", pattern: "(?:^|\\n)\\? for shortcuts$footer_end", state: .Idle },
+            DetectionRule { id: "busy.unknown-screen", pattern: "^", state: .Busy },
+        ],
+        title_rules: [],
+        approve_keys: .None,
+        deny_keys: .None,
+    }
+}
+
 pub fn builtin_manifest(agent: str) -> Option<DetectionManifest> {
     match agent {
         "claude" => .Some(claude_manifest()),
         "codex" => .Some(codex_manifest()),
         "pi" => .Some(pi_manifest()),
         "opencode" => .Some(opencode_manifest()),
+        "agy" => .Some(agy_manifest()),
         _ => .None,
     }
 }

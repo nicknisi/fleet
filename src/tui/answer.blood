@@ -144,9 +144,38 @@ priv fn trim_start_ws(s: str) -> str {
     if i == 0u64 { s.clone() } else { s[i..s.len()].clone() }
 }
 
+priv fn is_ws_or_border_only(line: str) -> bool {
+    for c in line.chars() {
+        let ws = c == 0x20u32 || c == 0x09u32 || c == 0x0du32 || c == 0x0au32
+        let border = c == 0x2503u32 || c == 0x2502u32
+        if !ws && !border { return false }
+    }
+    true
+}
+
 pub fn question_kind(agent: str, lines: [str]) -> Option<QuestionKind> {
     if agent == "claude" {
         return if is_claude_question_form(lines) { .Some(.Form) } else { .None }
+    }
+    if agent == "opencode" {
+        let footer: Option<str> = .None
+        let idx = lines.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let clean = fleet.terminal.strip_ansi(lines[idx])
+            if !is_ws_or_border_only(clean) {
+                footer = .Some(clean)
+                break
+            }
+        }
+        let .Some(line) = footer else { return .None }
+        let manifest = fleet.state.opencode_manifest()
+        for rule in manifest.rules {
+            if rule.id == "question.native-footer" {
+                return if fleet.state.rule_matches(rule, line) { .Some(.Form) } else { .None }
+            }
+        }
+        return .None
     }
     if agent != "codex" { return .None }
 
@@ -226,6 +255,10 @@ pub fn codex_input_focus(lines: [str], cursor_visible: bool) -> CodexInputFocus 
     }
 }
 
+pub fn supports_question_answer(agent: str) -> bool {
+    agent == "claude" || agent == "codex" || agent == "opencode"
+}
+
 pub fn answers_question_in_place(state: fleet.state.AgentState) -> bool {
-    (state.agent_type == "claude" || state.agent_type == "codex") && state.status == .Question
+    supports_question_answer(state.agent_type) && state.status == .Question
 }

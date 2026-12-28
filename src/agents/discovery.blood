@@ -22,6 +22,7 @@ pub struct DiscoveryScan {
 pub struct PsTable {
     pub comm_by_pid: Map<u64, str>,
     pub ppid_by_pid: Map<u64, u64>,
+    pub foreground_pids: Set<u64>,
 }
 
 /// Braille range U+2800..=U+28FF matching WORKING_GLYPH_PATTERN.
@@ -55,10 +56,11 @@ priv fn is_ascii_ws(b: u8) -> bool {
     b == 0x20u8 || b == 0x09u8 || b == 0x0du8
 }
 
-/// Parse `ps -eo pid=,ppid=,comm=` lines into pid->comm and pid->ppid maps.
+/// Parse `ps -eo pid=,ppid=,pgid=,tpgid=,comm=` (or legacy `pid=,ppid=,comm=`) lines.
 pub fn parse_ps_table(ps_table: [str]) -> PsTable {
     let comm_by_pid: Map<u64, str> = Map.new()
     let ppid_by_pid: Map<u64, u64> = Map.new()
+    let foreground_pids: Set<u64> = Set.new()
     for line in ps_table {
         let n = line.len()
         let i: u64 = 0u64
@@ -76,11 +78,41 @@ pub fn parse_ps_table(ps_table: [str]) -> PsTable {
         if i >= n { continue }
         let pid = std.num.parse_u64(line[p1_start..p1_end]) catch { _ => continue }
         let ppid = std.num.parse_u64(line[p2_start..p2_end]) catch { _ => continue }
-        let comm = normalize_comm(line[i..n])
+
+        // Optionally parse pgid and tpgid (tpgid may be -1 when detached from tty).
+        let comm_start = i
+        let j = i
+        while j < n && line.byte(j) >= 0x30u8 && line.byte(j) <= 0x39u8 { j += 1u64 }
+        if j > i && j < n && is_ascii_ws(line.byte(j)) {
+            let pgid_end = j
+            while j < n && is_ascii_ws(line.byte(j)) { j += 1u64 }
+            let tpgid_start = j
+            if j < n && line.byte(j) == 0x2du8 { j += 1u64 }
+            let tpgid_digits_start = j
+            while j < n && line.byte(j) >= 0x30u8 && line.byte(j) <= 0x39u8 { j += 1u64 }
+            if j > tpgid_digits_start && j < n && is_ascii_ws(line.byte(j)) {
+                let tpgid_end = j
+                while j < n && is_ascii_ws(line.byte(j)) { j += 1u64 }
+                if j < n {
+                    let pgid = std.num.parse_u64(line[i..pgid_end]) catch { _ => 0u64 }
+                    let tpgid = std.num.parse_i64(line[tpgid_start..tpgid_end]) catch { _ => -1i64 }
+                    if pgid > 0u64 && pgid.to_i64() == tpgid {
+                        let _ = foreground_pids.insert(pid)
+                    }
+                    comm_start = j
+                }
+            }
+        }
+
+        let comm = normalize_comm(line[comm_start..n])
         comm_by_pid.insert(pid, move comm)
         ppid_by_pid.insert(pid, ppid)
     }
-    PsTable { comm_by_pid: move comm_by_pid, ppid_by_pid: move ppid_by_pid }
+    PsTable {
+        comm_by_pid: move comm_by_pid,
+        ppid_by_pid: move ppid_by_pid,
+        foreground_pids: move foreground_pids,
+    }
 }
 
 /// Walk `start_pid` up its parent chain until hitting a known `pane_pid`.
@@ -117,16 +149,20 @@ pub fn discover_agents(
 
     table.comm_by_pid.for_each { pid, comm =>
         if opts.allowlist.contains(comm) {
-            if walk_to_pane(pid, table.ppid_by_pid, pane_pids) is .Some(pane_id) {
-                if !agent_by_pane.contains(pane_id) {
-                    agent_by_pane.insert(move pane_id, comm.clone())
+            // Background and headless agy workers do not own the pane's input.
+            let owns_input = comm != "agy" || table.foreground_pids.contains(pid)
+            if owns_input {
+                if walk_to_pane(pid, table.ppid_by_pid, pane_pids) is .Some(pane_id) {
+                    if !agent_by_pane.contains(pane_id) {
+                        agent_by_pane.insert(move pane_id, comm.clone())
+                    }
                 }
             }
         }
     }
 
     agent_by_pane.for_each { pane_id, agent_type =>
-        let uses_screen_glyph = agent_type != "codex"
+        let uses_screen_glyph = agent_type != "codex" && agent_type != "agy"
         let cap_text: str = match captures.get_view(pane_id) {
             .Some(t) => t.to_owned(),
             .None => "",
@@ -170,7 +206,7 @@ pub const DISCOVERY_LINES: u64 = 15u64
 
 pub fn default_allowlist() -> Set<str> {
     let s: Set<str> = Set.new()
-    let names: [str; 9] = ["claude", "codex", "pi", "aider", "cursor", "opencode", "gemini", "amp", "droid"]
+    let names: [str; 10] = ["claude", "codex", "pi", "aider", "cursor", "opencode", "gemini", "agy", "amp", "droid"]
     for n in names {
         let _ = s.insert(n.clone())
     }
@@ -215,19 +251,22 @@ pub fn read_discovery_config() -> DiscoveryConfig needs { std.sys.Env, std.sys.P
 }
 
 pub fn read_ps_table() -> Vec<str> needs { std.sys.Process } {
-    let cmd = std.sys.Command {
-        program: "ps",
-        args: ["-eo", "pid=,ppid=,comm="],
-        cwd: "",
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 0u64,
+    let specs: [str; 2] = ["pid=,ppid=,pgid=,tpgid=,comm=", "pid=,ppid=,comm="]
+    for spec in specs {
+        let cmd = std.sys.Command {
+            program: "ps",
+            args: ["-eo", spec.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Null,
+            timeout_ns: 0u64,
+        }
+        let out = try { std.sys.Process.run_status(cmd)? } catch { _ => continue }
+        if out.status is .Code { code } && code == 0u8 {
+            return out.stdout.split("\n")
+        }
     }
-    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return [] }
-    match out.status {
-        .Code { code } if code == 0u8 => out.stdout.split("\n"),
-        _ => [],
-    }
+    []
 }
 
 pub fn scan_discovered(

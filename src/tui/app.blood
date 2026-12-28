@@ -85,6 +85,8 @@ pub struct TuiApp {
     pub mode_before_kill: TuiMode,
     pub mode_before_answer: TuiMode,
     pub answer_opening_at_ms: Option<i64>,
+    pub answer_redraw_at_ms: Option<i64>,
+    pub answer_epoch: u64,
     pub answer_input: AnswerInput,
     pub send_buffer: str,
     pub rename_buffer: str,
@@ -116,6 +118,8 @@ pub fn TuiApp.new() -> TuiApp {
         mode_before_kill: .Dashboard,
         mode_before_answer: .Dashboard,
         answer_opening_at_ms: .None,
+        answer_redraw_at_ms: .None,
+        answer_epoch: 0u64,
         answer_input: AnswerInput.new(""),
         send_buffer: "",
         rename_buffer: "",
@@ -400,6 +404,7 @@ pub fn TuiApp.is_live(app: TuiApp) -> bool {
 }
 
 pub fn TuiApp.enter_answer(mut app: TuiApp, target: Option<fleet.state.AgentState>, queued: bool, now_ms: i64) {
+    app.answer_epoch += 1u64
     app.mode_before_answer = if app.mode == .Send {
         app.mode_before_send
     } else if app.mode == .Preview {
@@ -414,14 +419,17 @@ pub fn TuiApp.enter_answer(mut app: TuiApp, target: Option<fleet.state.AgentStat
     app.action_target = target.clone()
     app.action_error = .None
     app.answer_opening_at_ms = if queued { .Some(now_ms) } else { .None }
+    app.answer_redraw_at_ms = .None
     app.answer_input = AnswerInput.new(agent_type)
     app.mode = .Answer
 }
 
 pub fn TuiApp.exit_answer(mut app: TuiApp) {
+    app.answer_epoch += 1u64
     app.mode = app.mode_before_answer
     app.action_target = .None
     app.answer_opening_at_ms = .None
+    app.answer_redraw_at_ms = .None
 }
 
 pub fn TuiApp.move_up(mut app: TuiApp) {

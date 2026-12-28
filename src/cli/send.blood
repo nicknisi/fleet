@@ -29,14 +29,21 @@ pub fn run_send(
 
     let target = agents[0u64]
     let check = fleet.tui.can_send_to(target)
-    if !check.ok && !(force && target.status == .Busy) {
-        let hint = if target.status == .Busy { " — use --force to override" } else { "" }
+    // Antigravity reports unknown modal screens as BUSY; only an observed idle
+    // composer accepts prompts, even with --force.
+    let can_override = target.status == .Busy && target.agent_type != "agy"
+    if !check.ok && !(force && can_override) {
+        let hint = if can_override { " — use --force to override" } else { "" }
         std.sys.Stdio.eprintln("Session '$session': ${check.reason}$hint")
         return 1u8
     }
 
     try {
-        fleet.tmux.send_keys(target.pane_id, prompt)?
+        if target.agent_type == "agy" {
+            fleet.tmux.send_keys_guarded(target.pane_id, prompt, target.pane_pid, .Some("agy"))?
+        } else {
+            fleet.tmux.send_keys(target.pane_id, prompt)?
+        }
         0u8
     } catch {
         fleet.tmux.TmuxError { message } => {

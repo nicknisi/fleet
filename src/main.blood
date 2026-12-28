@@ -248,15 +248,28 @@ priv fn handle_key_event(mut rt: TuiRuntime, key: fleet.terminal.KeyEvent)
                 "y" => {
                     if rt.app.mode == .Preview {
                         if rt.app.selected_state() is .Some(sel) && sel.status == .Permit {
+                            let preview_screen: Option<str> = match rt.app.preview {
+                                .Some(pr) if pr.pane_id == sel.pane_id => .Some(pr.screen.clone()),
+                                _ => .None,
+                            }
                             let ok_err: Option<str> = try {
                                 let verified = rt.eng.refresh_action_state(sel, rt.dirs.view_of())?
                                 if verified.status != .Permit {
                                     .Some("Permission state changed")
                                 } else {
                                     try {
-                                        let keys = fleet.state.resolve_permit_keys(sel.pane_id, sel.agent_type, .Approve)?
+                                        let keys = fleet.state.resolve_permit_keys(
+                                            sel.pane_id,
+                                            sel.agent_type,
+                                            .Approve,
+                                            preview_screen,
+                                        )?
                                         try {
-                                            fleet.tmux.send_key_names(sel.pane_id, keys.view_of())?
+                                            if sel.agent_type == "agy" {
+                                                fleet.tmux.send_key_names_guarded(sel.pane_id, keys.view_of(), sel.pane_pid, .Some("agy"))?
+                                            } else {
+                                                fleet.tmux.send_key_names(sel.pane_id, keys.view_of())?
+                                            }
                                             .None
                                         } catch {
                                             fleet.tmux.TmuxError { message } => .Some(message)
@@ -277,15 +290,28 @@ priv fn handle_key_event(mut rt: TuiRuntime, key: fleet.terminal.KeyEvent)
                     if rt.app.mode == .Preview {
                         if rt.app.selected_state() is .Some(sel) && sel.status == .Permit {
                             handled_deny = true
+                            let preview_screen: Option<str> = match rt.app.preview {
+                                .Some(pr) if pr.pane_id == sel.pane_id => .Some(pr.screen.clone()),
+                                _ => .None,
+                            }
                             let ok_err: Option<str> = try {
                                 let verified = rt.eng.refresh_action_state(sel, rt.dirs.view_of())?
                                 if verified.status != .Permit {
                                     .Some("Permission state changed")
                                 } else {
                                     try {
-                                        let keys = fleet.state.resolve_permit_keys(sel.pane_id, sel.agent_type, .Deny)?
+                                        let keys = fleet.state.resolve_permit_keys(
+                                            sel.pane_id,
+                                            sel.agent_type,
+                                            .Deny,
+                                            preview_screen,
+                                        )?
                                         try {
-                                            fleet.tmux.send_key_names(sel.pane_id, keys.view_of())?
+                                            if sel.agent_type == "agy" {
+                                                fleet.tmux.send_key_names_guarded(sel.pane_id, keys.view_of(), sel.pane_pid, .Some("agy"))?
+                                            } else {
+                                                fleet.tmux.send_key_names(sel.pane_id, keys.view_of())?
+                                            }
                                             .None
                                         } catch {
                                             fleet.tmux.TmuxError { message } => .Some(message)
@@ -854,6 +880,7 @@ priv fn launch_tui(args: [str]) -> u8
                 if due {
                     rt.preview_attempt_pane = .Some(sel.pane_id.clone())
                     rt.preview_attempt_ns = after_ns
+                    let answer_epoch = rt.app.answer_epoch
                     let snap_opt: Option<fleet.tui.PreviewSnapshot> = if !control_latch.dead && !control_box.is_empty_linear() {
                         let popped: Option<fleet.tmux.TmuxControlClient> = try { .Some(control_box.pop_linear()?) } catch { _ => .None }
                         match move popped {
@@ -882,17 +909,19 @@ priv fn launch_tui(args: [str]) -> u8
                     }
                     match snap_opt {
                         .Some(snap) => {
-                            let lines = snap.screen.split("\n")
-                            rt.app.preview = .Some(snap)
-                            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-                            if rt.app.mode == .Answer {
-                                fleet.tui.refresh_answer(mut rt.app, lines.view_of(), now_ms)
-                            } else if watching_question(rt.app)
-                                && fleet.tui.question_kind(sel.agent_type, lines.view_of()).is_some()
-                            {
-                                let _ = fleet.tui.try_enter_answer(mut rt.app)
+                            if answer_epoch == rt.app.answer_epoch {
+                                let lines = snap.screen.split("\n")
+                                rt.app.preview = .Some(snap)
+                                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                                if rt.app.mode == .Answer {
+                                    fleet.tui.refresh_answer_epoch(mut rt.app, lines.view_of(), now_ms, answer_epoch)
+                                } else if watching_question(rt.app)
+                                    && fleet.tui.question_kind(sel.agent_type, lines.view_of()).is_some()
+                                {
+                                    let _ = fleet.tui.try_enter_answer(mut rt.app)
+                                }
+                                rt.needs_render = true
                             }
-                            rt.needs_render = true
                         }
                         .None => {
                             rt.app.action_error = .Some("Preview unavailable")

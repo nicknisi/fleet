@@ -15,9 +15,31 @@ pub fn resolve_permit_keys_from_lines(
     lines: [str],
     manifest: DetectionManifest,
     action: PermitAction,
+    preview_screen: Option<str> = .None,
 ) -> Vec<str> fails { PermitError } {
     if detect_from_pane_content(lines, manifest).status != .Some(.Permit) {
         fail PermitError { message: "No current permission dialog; inspect the target or use passthrough" }
+    }
+    if manifest.agent == "agy" {
+        let all_lines: Vec<str> = []
+        for l in lines { all_lines.push(l.clone()) }
+        let live = std.text.join(
+            fleet.tmux.process_capture_output(
+                fleet.terminal.strip_ansi(std.text.join(all_lines, "\n")),
+                lines.len(),
+            ),
+            "\n",
+        )
+        let shown: Option<str> = match preview_screen {
+            .Some(ps) => .Some(std.text.join(
+                fleet.tmux.process_capture_output(fleet.terminal.strip_ansi(ps), lines.len()),
+                "\n",
+            )),
+            .None => .None,
+        }
+        if shown != .Some(live) {
+            fail PermitError { message: "Antigravity permission preview changed; inspect it and try again" }
+        }
     }
     let start = if lines.len() > manifest.lines_from_bottom {
         lines.len() - manifest.lines_from_bottom
@@ -57,12 +79,17 @@ pub fn resolve_permit_keys_from_lines(
     }
 }
 
-pub fn resolve_permit_keys(pane_id: str, agent: str, action: PermitAction) -> Vec<str>
+pub fn resolve_permit_keys(
+    pane_id: str,
+    agent: str,
+    action: PermitAction,
+    preview_screen: Option<str> = .None,
+) -> Vec<str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process }
     fails { PermitError }
 {
     let effective = if agent.is_empty() { "claude" } else { agent }
     let manifest = load_detection_manifest(effective)
     let lines = capture_pane_lines(pane_id)
-    resolve_permit_keys_from_lines(lines.view_of(), manifest, action)?
+    resolve_permit_keys_from_lines(lines.view_of(), manifest, action, preview_screen)?
 }

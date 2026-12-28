@@ -163,6 +163,7 @@ pub struct StateDecision {
 
 @derive(Eq, Show)
 pub struct AgentState {
+    pub background_task_count: Option<u64> = .None,
     pub pane_id: str,
     pub pane_num: u64,
     pub pane_pid: Option<u64> = .None,
