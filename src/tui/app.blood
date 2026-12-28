@@ -1,0 +1,491 @@
+namespace fleet.tui
+
+@derive(Eq, Show)
+pub enum DashboardRow {
+    Header { session: str, label: str, count: u64, aggregate: fleet.state.AgentStatus },
+    Agent { state: fleet.state.AgentState, grouped: bool },
+}
+
+@derive(Copy, Eq, Show)
+pub enum TuiMode {
+    Dashboard,
+    Preview,
+    Send,
+    Rename,
+    Help,
+    Decision,
+    Passthrough,
+    Answer,
+    ConfirmKill,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Summary {
+    pub total: u64,
+    pub permit: u64,
+    pub question: u64,
+    pub done: u64,
+    pub busy: u64,
+}
+
+priv const MIN_SPLIT: f64 = 0.2
+priv const MAX_SPLIT: f64 = 0.8
+priv const DEFAULT_SPLIT: f64 = 0.45
+priv const DOUBLE_CLICK_MS: i64 = 400i64
+
+@derive(Eq, Show)
+pub struct GroupLabel {
+    pub label: str,
+    pub is_repo: bool,
+}
+
+priv fn str_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41u8 && b <= 0x5au8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let al = str_lower(a)
+    let bl = str_lower(b)
+    let min_len = std.num.min(al.len(), bl.len())
+    for i in 0u64..min_len {
+        let ba = al.byte(i)
+        let bb = bl.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if al.len() < bl.len() { return .Less }
+    if al.len() > bl.len() { return .Greater }
+    let min2 = std.num.min(a.len(), b.len())
+    for i in 0u64..min2 {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+pub struct TuiApp {
+    pub states: Vec<fleet.state.AgentState>,
+    pub filter: str,
+    pub filtering: bool,
+    pub selected_index: u64,
+    pub mode: TuiMode,
+    pub mode_before_send: TuiMode,
+    pub mode_before_rename: TuiMode,
+    pub mode_before_kill: TuiMode,
+    pub mode_before_answer: TuiMode,
+    pub answer_opening_at_ms: Option<i64>,
+    pub answer_redraw_at_ms: Option<i64>,
+    pub answer_epoch: u64,
+    pub answer_input: AnswerInput,
+    pub send_buffer: str,
+    pub rename_buffer: str,
+    pub action_target: Option<fleet.state.AgentState>,
+    pub action_error: Option<str>,
+    pub should_quit: bool,
+    pub tmux_down: bool,
+    pub hooks_missing: bool,
+    pub split_ratio: f64,
+    pub dragging: bool,
+    pub hover_divider: bool,
+    pub hover_pane_id: Option<str>,
+    pub spinner_frame: u64,
+    pub preview: Option<PreviewSnapshot>,
+    pub repo_group_mode: bool,
+    priv last_click_pane_id: Option<str>,
+    priv last_click_ts_ms: i64,
+}
+
+pub fn TuiApp.new() -> TuiApp {
+    TuiApp {
+        states: [],
+        filter: "",
+        filtering: false,
+        selected_index: 0u64,
+        mode: .Dashboard,
+        mode_before_send: .Dashboard,
+        mode_before_rename: .Dashboard,
+        mode_before_kill: .Dashboard,
+        mode_before_answer: .Dashboard,
+        answer_opening_at_ms: .None,
+        answer_redraw_at_ms: .None,
+        answer_epoch: 0u64,
+        answer_input: AnswerInput.new(""),
+        send_buffer: "",
+        rename_buffer: "",
+        action_target: .None,
+        action_error: .None,
+        should_quit: false,
+        tmux_down: false,
+        hooks_missing: false,
+        split_ratio: DEFAULT_SPLIT,
+        dragging: false,
+        hover_divider: false,
+        hover_pane_id: .None,
+        spinner_frame: 0u64,
+        preview: .None,
+        repo_group_mode: false,
+        last_click_pane_id: .None,
+        last_click_ts_ms: 0i64,
+    }
+}
+
+priv fn app_group_key(app: TuiApp, s: fleet.state.AgentState) -> str {
+    if app.repo_group_mode {
+        if s.git is .Some(g) {
+            return "repo:${g.repo_id}"
+        }
+    }
+    "session:${s.session}"
+}
+
+pub fn TuiApp.group_label(app: TuiApp, member: fleet.state.AgentState) -> GroupLabel {
+    if app.repo_group_mode {
+        if member.git is .Some(g) {
+            return GroupLabel { label: fleet.state.repo_label_from_id(g.repo_id), is_repo: true }
+        }
+    }
+    GroupLabel { label: member.custom_name.clone() ?? member.session.clone(), is_repo: false }
+}
+
+pub fn TuiApp.sorted_states(app: TuiApp) -> Vec<fleet.state.AgentState> {
+    let out = app.states.clone()
+    out.sort_by { a, b =>
+        let c = fleet.state.compare_status(a.status, b.status)
+        if c != .Equal { c } else { cmp_str(a.session, b.session) }
+    }
+    out
+}
+
+priv fn matches_filter(s: fleet.state.AgentState, lower_filter: str) -> bool {
+    if lower_filter.is_empty() { return true }
+    if str_lower(s.session).contains(lower_filter) { return true }
+    if str_lower(s.window).contains(lower_filter) { return true }
+    if fleet.state.agent_session_name(s) is .Some(n) && str_lower(n).contains(lower_filter) { return true }
+    if s.custom_name is .Some(n) && str_lower(n).contains(lower_filter) { return true }
+    if s.project is .Some(p) && str_lower(p).contains(lower_filter) { return true }
+    false
+}
+
+pub fn TuiApp.visible_states(app: TuiApp) -> Vec<fleet.state.AgentState> {
+    let sorted = app.sorted_states()
+    let lower_filter = str_lower(app.filter)
+    let group_order: Vec<str> = []
+    let groups: Map<str, Vec<fleet.state.AgentState>> = Map.new()
+
+    for s in sorted {
+        if s.status == .Shell || s.status == .Down { continue }
+        if !matches_filter(s, lower_filter) { continue }
+        let key = app_group_key(app, s)
+        let members: Vec<fleet.state.AgentState> = match groups.lookup(key) {
+            .Some(m) => m,
+            .None => {
+                group_order.push(key.clone())
+                []
+            }
+        }
+        members.push(s.clone())
+        groups.insert(key, move members)
+    }
+
+    let out: Vec<fleet.state.AgentState> = []
+    for key in group_order {
+        if groups.lookup(key) is .Some(members) {
+            members.sort_by { a, b =>
+                let c = fleet.state.compare_status(a.status, b.status)
+                if c != .Equal { c } else { cmp_str(fleet.state.window_label(a), fleet.state.window_label(b)) }
+            }
+            for m in members {
+                out.push(m.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn TuiApp.dashboard_rows(app: TuiApp) -> Vec<DashboardRow> {
+    let states = app.visible_states()
+    let rows: Vec<DashboardRow> = []
+    let i: u64 = 0u64
+    while i < states.len() {
+        let key = app_group_key(app, states[i])
+        let j = i
+        while j < states.len() && app_group_key(app, states[j]) == key {
+            j += 1u64
+        }
+        let count = j - i
+        if count == 1u64 {
+            rows.push(DashboardRow.Agent { state: states[i].clone(), grouped: false })
+        } else {
+            let gl = app.group_label(states[i])
+            rows.push(DashboardRow.Header {
+                session: states[i].session.clone(),
+                label: gl.label,
+                count,
+                aggregate: states[i].status,
+            })
+            for k in i..j {
+                rows.push(DashboardRow.Agent { state: states[k].clone(), grouped: true })
+            }
+        }
+        i = j
+    }
+    rows
+}
+
+pub fn TuiApp.selected_state(app: TuiApp) -> Option<fleet.state.AgentState> {
+    let visible = app.visible_states()
+    if visible.is_empty() { return .None }
+    let idx = std.num.min(app.selected_index, visible.len() - 1u64)
+    .Some(visible[idx].clone())
+}
+
+pub fn TuiApp.clamp_selection(mut app: TuiApp) {
+    let vis = app.visible_states()
+    let max = if vis.is_empty() { 0u64 } else { vis.len() - 1u64 }
+    if app.selected_index > max { app.selected_index = max }
+}
+
+pub fn TuiApp.action_state(app: TuiApp) -> Option<fleet.state.AgentState> {
+    let .Some(target) = app.action_target else { return .None }
+    for s in app.states {
+        if s.pane_id == target.pane_id && s.agent_type == target.agent_type && s.pane_pid == target.pane_pid {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn TuiApp.update_states(mut app: TuiApp, move new_states: Vec<fleet.state.AgentState>) {
+    let selected_pane: Option<str> = match app.selected_state() {
+        .Some(s) => .Some(s.pane_id),
+        .None => .None,
+    }
+    app.states = move new_states
+
+    if app.action_target is .Some(t) && app.action_state().is_none() {
+        let pane = t.pane_id.clone()
+        if app.mode == .ConfirmKill { app.exit_kill_confirm() }
+        if app.mode == .Passthrough { app.exit_passthrough() }
+        if app.mode == .Answer { app.exit_answer() }
+        if app.mode == .Rename { app.exit_rename() }
+        app.action_error = .Some("Target $pane disappeared or changed; nothing sent.")
+    }
+
+    if app.hover_pane_id is .Some(hp) {
+        let still_exists = false
+        for s in app.states {
+            if s.pane_id == hp {
+                still_exists = true
+                break
+            }
+        }
+        if !still_exists { app.hover_pane_id = .None }
+    }
+
+    if selected_pane is .Some(pid) {
+        let visible = app.visible_states()
+        for i in 0u64..visible.len() {
+            if visible[i].pane_id == pid {
+                app.selected_index = i
+                return
+            }
+        }
+    }
+    app.clamp_selection()
+}
+
+pub fn TuiApp.toggle_repo_group_mode(mut app: TuiApp) {
+    let selected_pane: Option<str> = match app.selected_state() {
+        .Some(s) => .Some(s.pane_id),
+        .None => .None,
+    }
+    app.repo_group_mode = !app.repo_group_mode
+    if selected_pane is .Some(pid) {
+        let visible = app.visible_states()
+        for i in 0u64..visible.len() {
+            if visible[i].pane_id == pid {
+                app.selected_index = i
+                return
+            }
+        }
+    }
+    app.clamp_selection()
+}
+
+pub fn TuiApp.shell_count(app: TuiApp) -> u64 {
+    let n: u64 = 0u64
+    for s in app.states {
+        if s.status == .Shell || s.status == .Down { n += 1u64 }
+    }
+    n
+}
+
+pub fn TuiApp.set_filter(mut app: TuiApp, text: str) {
+    app.filter = text.clone()
+    app.filtering = true
+    app.selected_index = 0u64
+}
+
+pub fn TuiApp.accept_filter(mut app: TuiApp) {
+    app.filtering = false
+}
+
+pub fn TuiApp.clear_filter(mut app: TuiApp) {
+    app.filter = ""
+    app.filtering = false
+    app.selected_index = 0u64
+}
+
+pub fn TuiApp.enter_send(mut app: TuiApp) {
+    app.action_target = app.selected_state()
+    app.action_error = .None
+    app.mode_before_send = app.mode
+    app.mode = .Send
+    app.send_buffer = ""
+}
+
+pub fn TuiApp.exit_send(mut app: TuiApp) {
+    app.mode = app.mode_before_send
+    app.action_target = .None
+    app.action_error = .None
+    app.send_buffer = ""
+}
+
+pub fn TuiApp.enter_rename(mut app: TuiApp, prefill: str) {
+    app.action_target = app.selected_state()
+    app.action_error = .None
+    app.mode_before_rename = app.mode
+    app.mode = .Rename
+    app.rename_buffer = prefill.clone()
+}
+
+pub fn TuiApp.exit_rename(mut app: TuiApp) {
+    app.mode = app.mode_before_rename
+    app.rename_buffer = ""
+    app.action_target = .None
+}
+
+pub fn TuiApp.enter_kill_confirm(mut app: TuiApp) {
+    app.action_target = app.selected_state()
+    app.action_error = .None
+    app.mode_before_kill = app.mode
+    app.mode = .ConfirmKill
+}
+
+pub fn TuiApp.exit_kill_confirm(mut app: TuiApp) {
+    app.mode = app.mode_before_kill
+    app.action_target = .None
+}
+
+pub fn TuiApp.enter_passthrough(mut app: TuiApp) {
+    app.action_target = app.selected_state()
+    app.action_error = .None
+    app.mode = .Passthrough
+}
+
+pub fn TuiApp.exit_passthrough(mut app: TuiApp) {
+    app.mode = .Preview
+    app.action_target = .None
+}
+
+pub fn TuiApp.is_live(app: TuiApp) -> bool {
+    app.mode == .Passthrough || app.mode == .Answer
+}
+
+pub fn TuiApp.enter_answer(mut app: TuiApp, target: Option<fleet.state.AgentState>, queued: bool, now_ms: i64) {
+    app.answer_epoch += 1u64
+    app.mode_before_answer = if app.mode == .Send {
+        app.mode_before_send
+    } else if app.mode == .Preview {
+        .Preview
+    } else {
+        .Dashboard
+    }
+    let agent_type = match target {
+        .Some(t) => t.agent_type.clone(),
+        .None => "",
+    }
+    app.action_target = target.clone()
+    app.action_error = .None
+    app.answer_opening_at_ms = if queued { .Some(now_ms) } else { .None }
+    app.answer_redraw_at_ms = .None
+    app.answer_input = AnswerInput.new(agent_type)
+    app.mode = .Answer
+}
+
+pub fn TuiApp.exit_answer(mut app: TuiApp) {
+    app.answer_epoch += 1u64
+    app.mode = app.mode_before_answer
+    app.action_target = .None
+    app.answer_opening_at_ms = .None
+    app.answer_redraw_at_ms = .None
+}
+
+pub fn TuiApp.move_up(mut app: TuiApp) {
+    if app.selected_index > 0u64 { app.selected_index -= 1u64 }
+}
+
+pub fn TuiApp.move_down(mut app: TuiApp) {
+    let vis = app.visible_states()
+    if !vis.is_empty() && app.selected_index + 1u64 < vis.len() {
+        app.selected_index += 1u64
+    }
+}
+
+pub fn TuiApp.summary(app: TuiApp) -> Summary {
+    let permit: u64 = 0u64
+    let question: u64 = 0u64
+    let done: u64 = 0u64
+    let busy: u64 = 0u64
+    for s in app.states {
+        match s.status {
+            .Permit => permit += 1u64,
+            .Question => question += 1u64,
+            .Done => done += 1u64,
+            .Busy => busy += 1u64,
+            _ => (),
+        }
+    }
+    Summary { total: app.states.len(), permit, question, done, busy }
+}
+
+pub fn TuiApp.list_width(app: TuiApp, cols: u64) -> u64 {
+    (cols.to_f64() * app.split_ratio).to_u64()
+}
+
+pub fn TuiApp.start_drag(mut app: TuiApp) {
+    app.dragging = true
+}
+
+pub fn TuiApp.update_drag(mut app: TuiApp, x: u64, cols: u64) {
+    if !app.dragging || cols == 0u64 { return }
+    let r = x.to_f64() / cols.to_f64()
+    app.split_ratio = if r < MIN_SPLIT { MIN_SPLIT } else if r > MAX_SPLIT { MAX_SPLIT } else { r }
+}
+
+pub fn TuiApp.end_drag(mut app: TuiApp) {
+    app.dragging = false
+}
+
+pub fn TuiApp.register_click(mut app: TuiApp, pane_id: str, now_ms: i64) -> bool {
+    let is_double = app.last_click_pane_id == .Some(pane_id.clone()) && (now_ms - app.last_click_ts_ms) <= DOUBLE_CLICK_MS
+    if is_double {
+        app.last_click_pane_id = .None
+        app.last_click_ts_ms = 0i64
+    } else {
+        app.last_click_pane_id = .Some(pane_id.clone())
+        app.last_click_ts_ms = now_ms
+    }
+    is_double
+}

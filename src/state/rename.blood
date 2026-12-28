@@ -1,0 +1,51 @@
+namespace fleet.state
+
+pub fn renames_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(home, ".cache")
+    std.path.join(std.path.join(cache, "fleet"), "renames.json")
+}
+
+pub fn load_renames_from(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    if !(std.sys.Fs.exists(path) ?? false) { return out }
+    let content = try { std.sys.Fs.read_text(path)? } catch { _ => return out }
+    let .Some(parsed) = fleet.json.parse(content) else { return out }
+    if parsed is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if values[i].as_str() is .Some(v) && !v.is_empty() {
+                out.insert(keys[i].clone(), v)
+            }
+        }
+    }
+    out
+}
+
+pub fn load_renames() -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+    load_renames_from(renames_path())
+}
+
+pub fn save_rename_to(session: str, label: str, path: str) needs { std.sys.Fs } {
+    let map = load_renames_from(path)
+    let trimmed = label.trim()
+    if trimmed.is_empty() {
+        let _ = map.remove(session)
+    } else {
+        map.insert(session.clone(), trimmed)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    map.for_each { k, v =>
+        w.field_str(k, v)
+    }
+    w.end_object()
+    let payload = "${w.finish()}\n"
+    if (try { Option.Some(std.path.parent(path)?) } catch { _ => .None }) is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    }
+    let _ = try { std.sys.write_text(path, payload)? } catch { _ => () }
+}
+
+pub fn save_rename(session: str, label: str) needs { std.sys.Env, std.sys.Fs } {
+    save_rename_to(session, label, renames_path())
+}

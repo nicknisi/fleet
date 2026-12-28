@@ -1,0 +1,47 @@
+namespace fleet.agents
+
+pub fn integration_keys() -> Vec<str> {
+    ["claude", "codex", "pi"]
+}
+
+priv fn unknown_integration_message(verb: str, key: str) -> str {
+    "Unknown integration '$key'. Try: fleet $verb claude, fleet $verb codex, fleet $verb pi\n"
+}
+
+pub fn run_integration_install(arg: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let key: str = match arg {
+        .Some(a) if !a.is_empty() && !a.starts_with("-") => a.clone(),
+        _ => "claude",
+    }
+    match key {
+        "claude" => fleet.cli.run_install(),
+        "codex" => fleet.cli.run_install_codex(),
+        "pi" => fleet.cli.run_install_pi(),
+        _ => {
+            let msg = unknown_integration_message("install", key)
+            let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+            1u8
+        }
+    }
+}
+
+pub fn run_integration_uninstall(arg: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let key: str = match arg {
+        .Some(a) if !a.is_empty() && !a.starts_with("-") => a.clone(),
+        _ => "claude",
+    }
+    match key {
+        "claude" => fleet.cli.run_uninstall(),
+        "codex" => fleet.cli.run_uninstall_codex(),
+        "pi" => fleet.cli.run_uninstall_pi(),
+        _ => {
+            let msg = unknown_integration_message("uninstall", key)
+            let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+            1u8
+        }
+    }
+}

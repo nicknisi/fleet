@@ -1,0 +1,118 @@
+namespace fleet.tui
+
+@derive(Copy, Eq, Show)
+pub enum CodexInputFocus {
+    Editing,
+    Options,
+    AsyncEditing,
+    AsyncOptions,
+}
+
+pub struct AnswerInput {
+    pub agent_type: str,
+    priv in_paste: bool = false,
+    priv paste_has_text: bool = false,
+}
+
+pub fn AnswerInput.new(agent_type: str) -> AnswerInput {
+    AnswerInput { agent_type: agent_type.clone(), in_paste: false, paste_has_text: false }
+}
+
+priv fn bytes_eq_ascii(data: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    if end - start != lit.len() { return false }
+    for i in 0u64..lit.len() {
+        if data[start + i] != lit[i] { return false }
+    }
+    true
+}
+
+priv fn is_csi_ab_arrow(data: [u8], start: u64, end: u64) -> bool {
+    // Matches `^[0-9;]*[AB]$` on bytes after ESC [
+    if end <= start { return false }
+    let last = data[end - 1u64]
+    if last != 0x41u8 && last != 0x42u8 { return false }
+    for i in start..(end - 1u64) {
+        let b = data[i]
+        if !((b >= 0x30u8 && b <= 0x39u8) || b == 0x3bu8) { return false }
+    }
+    true
+}
+
+priv fn copy_prefix(data: [u8], end: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(data[0u64..end])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn AnswerInput.prefix(mut ai: AnswerInput, data: [u8], focus: CodexInputFocus) -> Vec<u8> {
+    let options = focus == .Options || focus == .AsyncOptions
+    let async_form = focus == .AsyncOptions || focus == .AsyncEditing
+    let n = data.len()
+    let last_digit: Option<u64> = .None
+    for i in 0u64..n {
+        if data[i] >= 0x31u8 && data[i] <= 0x39u8 {
+            last_digit = .Some(i)
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        if data[i] == 0x1bu8 && i + 1u64 < n && data[i + 1u64] == 0x5bu8 {
+            let end = i + 2u64
+            while end < n && !(data[end] >= 0x40u8 && data[end] <= 0x7eu8) {
+                end += 1u64
+            }
+            if end == n { break }
+            let seq_end = end + 1u64
+            if bytes_eq_ascii(data, i, seq_end, b"\x1b[200~") {
+                ai.in_paste = true
+                ai.paste_has_text = false
+            } else if bytes_eq_ascii(data, i, seq_end, b"\x1b[201~") {
+                ai.in_paste = false
+                if ai.paste_has_text { options = false }
+            } else if !ai.in_paste
+                && ai.agent_type == "codex"
+                && (bytes_eq_ascii(data, i, seq_end, b"\x1b[1;3B")
+                    || (async_form && bytes_eq_ascii(data, i, seq_end, b"\x1b[1;2C")))
+            {
+                return copy_prefix(data, seq_end)
+            } else if !ai.in_paste
+                && ai.agent_type == "codex"
+                && (match last_digit {
+                    .Some(ld) => end < ld,
+                    .None => false,
+                })
+                && (options || (async_form && is_csi_ab_arrow(data, i + 2u64, seq_end)))
+            {
+                return copy_prefix(data, seq_end)
+            }
+            i = seq_end
+            continue
+        }
+
+        if ai.in_paste {
+            ai.paste_has_text = true
+        } else if data[i] == 0x0du8 || (ai.agent_type == "codex" && data[i] == 0x1du8) {
+            return copy_prefix(data, i + 1u64)
+        } else if ai.agent_type == "codex" {
+            let byte = data[i]
+            if options && byte >= 0x31u8 && byte <= 0x39u8 {
+                return copy_prefix(data, i + 1u64)
+            }
+            let before_digit = match last_digit {
+                .Some(ld) => i < ld,
+                .None => false,
+            }
+            if byte == 0x09u8
+                || ((byte == 0x08u8 || byte == 0x7fu8 || byte == 0x10u8 || byte == 0x0eu8) && before_digit)
+            {
+                return copy_prefix(data, i + 1u64)
+            }
+            if async_form && byte >= 0x20u8 && byte != 0x7fu8 {
+                options = false
+            }
+        }
+        i += 1u64
+    }
+    copy_prefix(data, n)
+}

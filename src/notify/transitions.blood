@@ -1,0 +1,61 @@
+namespace fleet.notify
+
+priv fn is_stop_state(status: fleet.state.AgentStatus) -> bool {
+    status is .Done | .Permit | .Question | .Idle
+}
+
+@derive(Eq, Show)
+pub struct Notification {
+    pub pane_id: str,
+    pub agent_type: str,
+    pub label: str,
+    pub status: fleet.state.AgentStatus,
+}
+
+pub struct NotificationDecision {
+    pub candidates: Vec<Notification>,
+    pub previous: Map<str, fleet.state.AgentStatus>,
+}
+
+pub fn decide_notifications(
+    states: [fleet.state.AgentState],
+    previous: Map<str, fleet.state.AgentStatus>,
+) -> NotificationDecision {
+    let next: Map<str, fleet.state.AgentStatus> = Map.new()
+    let candidates: Vec<Notification> = []
+    for s in states {
+        next.insert(s.pane_id.clone(), s.status)
+        if previous.lookup(s.pane_id) == .Some(.Busy) && is_stop_state(s.status) {
+            candidates.push(Notification {
+                pane_id: s.pane_id.clone(),
+                agent_type: s.agent_type.clone(),
+                label: fleet.state.session_label(s),
+                status: s.status,
+            })
+        }
+    }
+    NotificationDecision { candidates: move candidates, previous: move next }
+}
+
+pub fn apply_suppression(
+    candidates: [Notification],
+    focused_panes: Set<str>,
+    fleet_pane_id: Option<str>,
+) -> Vec<Notification> {
+    if fleet_pane_id is .Some(fp) && focused_panes.contains(fp) {
+        return []
+    }
+    let out: Vec<Notification> = []
+    if focused_panes.len() == 0u64 {
+        for c in candidates {
+            out.push(c.clone())
+        }
+        return out
+    }
+    for c in candidates {
+        if !focused_panes.contains(c.pane_id) {
+            out.push(c.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,115 @@
+namespace fleet.state
+
+pub fn hook_belongs_to_pane(
+    hook_session: str,
+    hook_tmux_pid: u64,
+    pane_session: str,
+    pane_tmux_pid: Option<u64>,
+) -> bool {
+    if hook_tmux_pid > 0u64 {
+        if pane_tmux_pid is .Some(pid) && pid > 0u64 {
+            return hook_tmux_pid == pid
+        }
+    }
+    hook_session == pane_session
+}
+
+pub fn resolve_pane_hooks(
+    panes: [fleet.tmux.PaneInfo],
+    statuses: [ResolvedHookStatus],
+) -> Map<str, ResolvedHookStatus> {
+    let live: Map<str, fleet.tmux.PaneInfo> = Map.new()
+    for pane in panes {
+        live.insert(pane.pane_id.clone(), pane.clone())
+    }
+    let hooks: Map<str, ResolvedHookStatus> = Map.new()
+    for hook in statuses {
+        let .Some(pane) = live.get_view(hook.pane) else { continue }
+        if !hook_belongs_to_pane(hook.session, hook.tmux_pid, pane.session_name, pane.tmux_pid) {
+            continue
+        }
+        let take_new = match hooks.get_view(hook.pane) {
+            .Some(prev) => hook.ts > prev.ts,
+            .None => true,
+        }
+        if take_new {
+            hooks.insert(hook.pane.clone(), hook.clone())
+        }
+    }
+    hooks
+}
+
+pub fn pane_num_str(pane_id: str) -> str {
+    if pane_id.starts_with("%") {
+        pane_id[1u64..pane_id.len()].clone()
+    } else {
+        pane_id.clone()
+    }
+}
+
+pub fn status_file_path(dir: str, pane_id: str) -> str {
+    std.path.join(dir, "${pane_num_str(pane_id)}.status")
+}
+
+pub fn events_file_path(dir: str, pane_id: str) -> str {
+    std.path.join(dir, "${pane_num_str(pane_id)}.events.jsonl")
+}
+
+pub fn write_file_atomic(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+pub fn parse_status_file(content: str) -> Option<HookStatus> {
+    let .Some(parsed) = fleet.json.parse(content) else { return .None }
+    if !parsed.is_object() { return .None }
+    let state = fleet.json.get_str(parsed, "state") ?? "idle"
+    let pane = fleet.json.get_str(parsed, "pane") ?? ""
+    let session = fleet.json.get_str(parsed, "session") ?? ""
+    let tool = fleet.json.get_str(parsed, "tool") ?? ""
+    let name: Option<str> = match fleet.json.get_str(parsed, "name") {
+        .Some(n) if !n.is_empty() => .Some(n),
+        _ => .None,
+    }
+    let ts = fleet.json.get_i64(parsed, "ts") ?? 0i64
+    let tmux_pid = fleet.json.get_u64(parsed, "tmux_pid") ?? 0u64
+    .Some(HookStatus { state, pane, session, tool, name, ts, tmux_pid })
+}
+
+pub fn to_resolved_hook(h: HookStatus, agent: str, status_dir: str) -> ResolvedHookStatus {
+    ResolvedHookStatus {
+        state: h.state.clone(),
+        pane: h.pane.clone(),
+        session: h.session.clone(),
+        tool: h.tool.clone(),
+        name: h.name.clone(),
+        ts: h.ts,
+        tmux_pid: h.tmux_pid,
+        agent: agent.clone(),
+        status_dir: status_dir.clone(),
+    }
+}
+
+pub fn read_status_dir(dir: str, agent: str) -> Vec<ResolvedHookStatus> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return [] }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return [] }
+    let statuses: Vec<ResolvedHookStatus> = []
+    for entry in entries {
+        if !entry.name.ends_with(".status") { continue }
+        let path = std.path.join(dir, entry.name)
+        let content = try { std.sys.Fs.read_text(path)? } catch { _ => continue }
+        if parse_status_file(content) is .Some(st) {
+            statuses.push(to_resolved_hook(st, agent, dir))
+        }
+    }
+    statuses
+}
+
+pub fn read_all_status_dirs(dirs: [fleet.agents.AgentDir]) -> Vec<ResolvedHookStatus> needs { std.sys.Fs } {
+    let all: Vec<ResolvedHookStatus> = []
+    for d in dirs {
+        for s in read_status_dir(d.status_dir, d.name) {
+            all.push(s.clone())
+        }
+    }
+    all
+}

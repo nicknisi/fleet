@@ -1,0 +1,482 @@
+namespace fleet.state
+
+test "AgentStatus priority, attention, wire names, and age formatting" {
+    assert status_priority(.Permit) < status_priority(.Question)
+    assert status_priority(.Question) < status_priority(.Done)
+    assert status_priority(.Done) < status_priority(.Busy)
+    assert status_priority(.Busy) < status_priority(.Idle)
+    assert status_priority(.Idle) < status_priority(.Shell)
+    assert status_priority(.Shell) < status_priority(.Down)
+
+    assert needs_attention(.Permit) && needs_attention(.Question) && needs_attention(.Done)
+    assert !needs_attention(.Busy) && !needs_attention(.Idle) && !needs_attention(.Shell)
+
+    assert AgentStatus.from_wire("PERMIT") == .Some(.Permit)
+    assert AgentStatus.from_wire("bogus").is_none()
+
+    assert format_age_delta(-5i64) == "now"
+    assert format_age_delta(4i64) == "now"
+    assert format_age_delta(42i64) == "42s"
+    assert format_age_delta(125i64) == "2m"
+    assert format_age_delta(7200i64) == "2h"
+    assert format_age_delta(172800i64) == "2d"
+}
+
+test "extract_claude_name, extract_pi_title_name, and window_label" {
+    assert extract_claude_name("✳ Fix tests") == .Some("Fix tests")
+    assert extract_claude_name("✳  ").is_none()
+    assert extract_claude_name("bash").is_none()
+
+    assert extract_pi_title_name("π - myproj", "/work/myproj").is_none()
+    assert extract_pi_title_name("π — myproj", "/work/myproj").is_none()
+    assert extract_pi_title_name("π - auth refactor - myproj", "/work/myproj") == .Some("auth refactor")
+    assert extract_pi_title_name("⠋ π - auth refactor - myproj", "/work/myproj") == .Some("auth refactor")
+    assert extract_pi_title_name("auth refactor — myproj", "/work/myproj") == .Some("auth refactor")
+
+    let st = AgentState {
+        pane_id: "%1",
+        pane_num: 1u64,
+        session: "main",
+        window: "fleet",
+        window_id: "@1",
+        status: .Idle,
+        project: .Some("~/dev/api"),
+    }
+    assert window_label(st) == "api"
+    let st2 = AgentState { window: "☰ fleet", ..st }
+    assert window_label(st2) == "api"
+}
+
+test "git metadata parsers: parse_rev_parse, parse_status_v2, parse_numstat" {
+    let rp = parse_rev_parse(".git\n/repo/root\n", "/repo/root/sub")
+    assert rp == .Some(RevParse { common_dir: "/repo/root/sub/.git", worktree_root: "/repo/root" })
+    assert parse_rev_parse("only-one\n", "/repo").is_none()
+
+    let sv2 = parse_status_v2("""
+# branch.oid abcdef1234
+# branch.head feat/blood
+# branch.upstream origin/feat/blood
+# branch.ab +3 -1
+1 M. N... 100644 100644 100644 a b src/a.blood
+1 .M N... 100644 100644 100644 a b src/b.blood
+? untracked.txt
+""")
+    assert sv2.branch == .Some("feat/blood")
+    assert !sv2.detached
+    assert sv2.head == .Some("abcdef1234")
+    assert sv2.upstream == .Some("origin/feat/blood")
+    assert sv2.ahead == 3i64 && sv2.behind == 1i64
+    assert sv2.staged == 1u64 && sv2.unstaged == 1u64 && sv2.untracked == 1u64 && sv2.dirty
+
+    let det = parse_status_v2("# branch.oid (initial)\n# branch.head (detached)\n")
+    assert det.detached && det.branch.is_none() && det.head.is_none() && !det.dirty
+
+    let ns = parse_numstat("10\t2\tsrc/a.ts\n-\t-\timg.png\n")
+    assert ns == GitDiffstat { files: 2u64, added: 10u64, removed: 2u64 }
+}
+
+test "all built-in detection manifest rules compile cleanly" {
+    let manifests: [DetectionManifest; 4] = [
+        claude_manifest(),
+        codex_manifest(),
+        opencode_manifest(),
+        pi_manifest(),
+    ]
+    for m in manifests {
+        for r in m.rules {
+            assert compile_rule_regex(r).is_some()
+        }
+        for tr in m.title_rules {
+            assert compile_rule_regex(tr).is_some()
+        }
+    }
+}
+
+test "scraper classifies claude, codex, opencode, and pi screens and titles" {
+    let cm = claude_manifest()
+    // Live working counter outranks lingering permission prompt
+    let busy_over_permit = detect_from_pane_content(["Do you want to proceed?", "Thinking (1m 05s · 2.1k tokens)"], cm)
+    assert busy_over_permit.status == .Some(.Busy)
+
+    let claude_elapsed = detect_from_pane_content(["Baking… (running PreToolUse hook · 1m 44s · still thinking)"], cm)
+    assert claude_elapsed.status == .Some(.Busy)
+    assert claude_elapsed.rule_id == .Some("busy.spinner-elapsed")
+
+    let permit = detect_from_pane_content(["Allow Bash? [y/n]"], cm)
+    assert permit.status == .Some(.Permit)
+    assert permit.rule_id == .Some("permit.yn")
+
+    let idle = detect_from_pane_content(["❯ ", "some old text", "more text"], cm)
+    assert idle.status == .Some(.Idle)
+    assert idle.rule_id == .Some(PROMPT_MARKER_RULE_ID)
+
+    assert detect_from_title("⠂ fix flaky tests", cm).status == .Some(.Busy)
+
+    // Codex rules & title refinement
+    let xm = codex_manifest()
+    let q_async = detect_from_pane_content(["  enter submit  ^] skip  shift+→ main prompt"], xm)
+    assert q_async.status == .Some(.Question)
+    assert q_async.rule_id == .Some("question.async-answer")
+
+    let q_queued = detect_from_pane_content([
+        "• Queued follow-up inputs",
+        "? 2 questions · 1m 5s",
+        "shift + ← to answer",
+    ], xm)
+    assert q_queued.status == .Some(.Question)
+    assert q_queued.rule_id == .Some("question.queued-follow-up")
+
+    let title_ar = detect_from_title("Action Required - codex", xm)
+    assert title_ar.status == .Some(.Permit)
+    let refined = refine_title_with_screen("codex", title_ar, q_queued)
+    assert refined.status == .Some(.Question)
+
+    // Opencode rules
+    let om = opencode_manifest()
+    assert detect_from_pane_content(["△ Permission required"], om).status == .Some(.Permit)
+    assert detect_from_pane_content(["■■■■■■⬝⬝⬝⬝"], om).status == .Some(.Busy)
+
+    // Pi anchored composer spinner
+    let pm = pi_manifest()
+    assert detect_from_pane_content(["│ ⠋ │"], pm).status == .Some(.Busy)
+    assert detect_from_pane_content(["some text ⠋ in transcript"], pm).status.is_none()
+}
+
+test "resolve_permit_keys_from_lines respects rule overrides, manifest defaults, and refuses non-PERMIT" {
+    let cm = claude_manifest()
+    assert resolve_permit_keys_from_lines(["Allow? [y/n]"], cm, .Approve)? == ["y"]
+    assert resolve_permit_keys_from_lines(["Allow? [y/n]"], cm, .Deny)? == ["n"]
+    assert resolve_permit_keys_from_lines(["Do you want to proceed?"], cm, .Approve)? == ["1"]
+    assert resolve_permit_keys_from_lines(["Do you want to proceed?"], cm, .Deny)? == ["Escape"]
+
+    let refused = try {
+        let _ = resolve_permit_keys_from_lines(["❯ idle prompt"], cm, .Approve)?
+        false
+    } catch {
+        PermitError { .. } => true
+    }
+    assert refused
+}
+
+test "events parsing and derivation handles AskUserQuestion, Stop, and Acknowledged" {
+    let evs = parse_event_log("""
+{"event":"PreToolUse","ts":10,"tool":"AskUserQuestion"}
+{"event":"Notification","ts":11,"notification_type":"permission_prompt"}
+""")
+    assert derive_status_from_events(evs.view_of()) == .Some(.Question)
+
+    let evs2 = parse_event_log("""
+{"event":"PreToolUse","ts":10,"tool":"Bash"}
+{"event":"Notification","ts":11,"notification_type":"permission_prompt"}
+""")
+    assert derive_status_from_events(evs2.view_of()) == .Some(.Permit)
+
+    let evs3 = parse_event_log("{\"event\":\"Stop\",\"ts\":12}\n{\"event\":\"Acknowledged\",\"ts\":13}\n")
+    assert derive_status_from_events(evs3.view_of()) == .Some(.Idle)
+
+    let evs4 = parse_event_log("{\"event\":\"Stop\",\"ts\":12,\"background_tasks\":true}\n")
+    assert derive_status_from_events(evs4.view_of()) == .Some(.Busy)
+}
+
+test "fuse_state_at enforces layer precedence, timeout decay, and spinner protection" {
+    // Scrape PERMIT trusted absolutely over idle hook
+    let r1 = fuse_state_at(
+        FuseInput {
+            hook_state: "idle",
+            hook_ts: 100i64,
+            event_status: .None,
+            scrape_status: .Some(.Permit),
+            scrape_rule_id: .Some("permit.yn"),
+        },
+        105i64,
+    )
+    assert r1.status == .Permit && r1.decision.winner == .Scrape
+
+    // BUSY decays to IDLE after 180s
+    let r2 = fuse_state_at(
+        FuseInput {
+            hook_state: "working",
+            hook_ts: 100i64,
+            event_status: .None,
+            scrape_status: .None,
+        },
+        280i64,
+    )
+    assert r2.status == .Idle && r2.decision.working_timeout_fired && r2.decision.winner == .Default
+
+    // Weak busy.spinner-glyph cannot override DONE
+    let r3 = fuse_state_at(
+        FuseInput {
+            hook_state: "done",
+            hook_ts: 100i64,
+            event_status: .Some(.Done),
+            event_ts: .Some(100i64),
+            scrape_status: .Some(.Busy),
+            scrape_rule_id: .Some("busy.spinner-glyph"),
+        },
+        105i64,
+    )
+    assert r3.status == .Done
+
+    // Scrape IDLE clears stale PERMIT but never demotes DONE
+    let r4 = fuse_state_at(
+        FuseInput {
+            hook_state: "permit",
+            hook_ts: 100i64,
+            event_status: .None,
+            scrape_status: .Some(.Idle),
+        },
+        105i64,
+    )
+    assert r4.status == .Idle
+
+    let r5 = fuse_state_at(
+        FuseInput {
+            hook_state: "done",
+            hook_ts: 100i64,
+            event_status: .None,
+            scrape_status: .Some(.Idle),
+        },
+        105i64,
+    )
+    assert r5.status == .Done
+}
+
+test "acknowledge_plan clears ready hook or event DONE while preserving extra fields" {
+    let doc = fleet.json.parse("{\"state\":\"done\",\"pane\":\"%1\",\"tool\":\"Bash\",\"custom\":\"keep\",\"ts\":10}")
+    let .Some(obj) = doc else { assert false; return }
+    let plan = acknowledge_plan(obj, [EventEntry { event: "Stop", ts: 11i64 }], 50i64)
+    assert plan.append_ack
+    let .Some(updated) = plan.status else { assert false; return }
+    assert fleet.json.get_str(updated, "state") == .Some("idle")
+    assert fleet.json.get_str(updated, "custom") == .Some("keep")
+    assert fleet.json.get_i64(updated, "ts") == .Some(50i64)
+}
+
+test "selector, repo_groups, presence, and snapshot JSON round-trip" {
+    let s1 = AgentState {
+        pane_id: "%1",
+        pane_num: 1u64,
+        session: "api",
+        window: "build",
+        window_id: "@2",
+        status: .Done,
+        agent_type: "claude",
+        git: .Some(GitMetadata {
+            repo_id: "/work/repo/.git",
+            common_dir: "/work/repo/.git",
+            worktree_root: "/work/repo",
+            branch: .Some("main"),
+            detached: false,
+            head: .Some("abc"),
+            dirty: false,
+            staged: 0u64,
+            unstaged: 0u64,
+            untracked: 0u64,
+            ahead: 0i64,
+            behind: 0i64,
+            upstream: .None,
+            diffstat: GitDiffstat { files: 0u64, added: 0u64, removed: 0u64 },
+        }),
+    }
+    let s2 = AgentState {
+        pane_id: "%2",
+        pane_num: 2u64,
+        session: "api",
+        window: "test",
+        window_id: "@3",
+        status: .Busy,
+        agent_type: "codex",
+        git: .Some(GitMetadata {
+            repo_id: "/work/repo/.git",
+            common_dir: "/work/repo/.git",
+            worktree_root: "/work/repo-wt2",
+            branch: .Some("feat"),
+            detached: false,
+            head: .Some("def"),
+            dirty: true,
+            staged: 1u64,
+            unstaged: 0u64,
+            untracked: 0u64,
+            ahead: 1i64,
+            behind: 0i64,
+            upstream: .None,
+            diffstat: GitDiffstat { files: 1u64, added: 5u64, removed: 0u64 },
+        }),
+    }
+
+    let (_, m_pane) = resolve_state_selector("%1", [s1.clone(), s2.clone()])
+    assert m_pane.len() == 1u64 && m_pane[0u64].pane_id == "%1"
+    let (_, m_sw) = resolve_state_selector("api:test", [s1.clone(), s2.clone()])
+    assert m_sw.len() == 1u64 && m_sw[0u64].pane_id == "%2"
+    let (_, m_sess) = resolve_state_selector("api", [s1.clone(), s2.clone()])
+    assert m_sess.len() == 2u64
+
+    let groups = compute_repo_groups([s1.clone(), s2.clone()])
+    assert sibling_worktree_count(s1, groups) == 1u64
+    assert repo_label_from_id("/work/repo/.git") == "repo"
+    assert repo_label_from_id("/work/bare.git") == "bare"
+
+    // Encode + decode AgentState round-trip
+    let w = std.json.Writer.new()
+    write_agent_state_json(mut w, s1)
+    let encoded = w.finish()
+    let .Some(val) = fleet.json.parse(encoded) else { assert false; return }
+    let .Some(decoded) = decode_agent_state_val(val) else { assert false; return }
+    assert decoded.pane_id == "%1" && decoded.status == .Done && decoded.agent_type == "claude"
+}
+
+test "tmux_socket_id_from sanitizes socket paths" {
+    assert tmux_socket_id_from(.None) == "default"
+    assert tmux_socket_id_from(.Some("/tmp/tmux-501/my-socket,12345,0")) == "my-socket"
+    assert tmux_socket_id_from(.Some("/path with spaces/odd socket!,1,2")) == "oddsocket"
+}
+
+test "real fixtures in src/state/fixtures classify identically" {
+    provide { std.sys.Host } {
+        let cm = claude_manifest()
+        let cb = std.sys.Fs.read_text("src/state/fixtures/claude-busy.txt")?
+        assert detect_from_pane_content(cb.split("\n").view_of(), cm).status == .Some(.Busy)
+        let ci = std.sys.Fs.read_text("src/state/fixtures/claude-idle.txt")?
+        assert detect_from_pane_content(ci.split("\n").view_of(), cm).status == .Some(.Idle)
+        let cp = std.sys.Fs.read_text("src/state/fixtures/claude-permit.txt")?
+        assert detect_from_pane_content(cp.split("\n").view_of(), cm).status == .Some(.Permit)
+
+        let xm = codex_manifest()
+        let xb = std.sys.Fs.read_text("src/state/fixtures/codex-busy.txt")?
+        let xbt = std.sys.Fs.read_text("src/state/fixtures/codex-busy.title")?.trim()
+        assert detect_from_pane_content(xb.split("\n").view_of(), xm).status == .Some(.Busy)
+            || detect_from_title(xbt, xm).status == .Some(.Busy)
+        let xp = std.sys.Fs.read_text("src/state/fixtures/codex-permit.txt")?
+        assert detect_from_pane_content(xp.split("\n").view_of(), xm).status == .Some(.Permit)
+
+        let om = opencode_manifest()
+        let ob = std.sys.Fs.read_text("src/state/fixtures/opencode-busy.txt")?
+        assert detect_from_pane_content(ob.split("\n").view_of(), om).status == .Some(.Busy)
+        let op = std.sys.Fs.read_text("src/state/fixtures/opencode-permit.txt")?
+        assert detect_from_pane_content(op.split("\n").view_of(), om).status == .Some(.Permit)
+    }
+}
+
+test "unhooked Codex 0.154 idle decorations do not read as working" {
+    let xm = codex_manifest()
+    let composer = "\n    ⠄       ⢀        ⠐\n›⠁Ask Codex to do anything    ⠈  ⠂\n  ⠠       ⢀"
+    let idle_lines = "Completed the task.$composer".split("\n")
+    assert detect_from_pane_content(idle_lines.view_of(), xm).status == .None
+    assert detect_from_title("Codex", xm).status == .None
+
+    let busy_lines = "• Working (2m 01s • esc to interrupt)$composer".split("\n")
+    assert detect_from_pane_content(busy_lines.view_of(), xm).status == .Some(.Busy)
+    assert detect_from_title("⠋ Working", xm).status == .Some(.Busy)
+
+    let permit_lines = "press enter to confirm or esc to cancel$composer".split("\n")
+    assert detect_from_pane_content(permit_lines.view_of(), xm).status == .Some(.Permit)
+}
+
+test "OPENCODE_MANIFEST routes native question controls to QUESTION and preserves legacy PERMIT" {
+    provide { std.sys.Host } {
+        let om = opencode_manifest()
+        let qtext = std.sys.Fs.read_text("src/state/fixtures/opencode-question.txt")?
+        let captured = qtext.split("\n")
+        let res = detect_from_pane_content(captured.view_of(), om)
+        assert res.status == .Some(.Question) && res.rule_id == .Some("question.native-footer")
+
+        let with_earlier: Vec<str> = ["△ Permission required in earlier output"]
+        for l in captured { with_earlier.push(l.clone()) }
+        assert detect_from_pane_content(with_earlier.view_of(), om).status == .Some(.Question)
+
+        assert detect_from_pane_content(["  ┃  ↑↓ select  enter submit  esc dismiss"], om).status == .Some(.Question)
+        assert detect_from_pane_content(["  ┃  ↑↓ select  enter toggle  esc dismiss"], om).status == .Some(.Question)
+        assert detect_from_pane_content(["  ┃  ⇆ tab  enter submit  esc dismiss"], om).status == .Some(.Question)
+
+        // Stale question footers followed by another line must not match
+        assert detect_from_pane_content(["  ┃ ⇆ tab  ↑↓ select  enter confirm  esc dismiss", "Toast: updated"], om).status.is_none()
+        assert detect_from_pane_content(["  ┃ ↑↓ select  enter submit  esc dismiss", "────────"], om).status.is_none()
+
+        // Legacy permission footer stays PERMIT even with a trailing toast
+        let toast_permit = detect_from_pane_content(["  ↑↓ select · enter confirm · esc dismiss", "Toast: updated"], om)
+        assert toast_permit.status == .Some(.Permit) && toast_permit.rule_id == .Some("permit.dismiss-confirm")
+    }
+}
+
+test "Antigravity CLI manifest, background tasks, and preview-checked permit keys" {
+    let manifest = agy_manifest()
+    let busy = "esc to cancel                         accept-edits · Gemini · low"
+    let idle = "? for shortcuts                       accept-edits · Gemini · low"
+
+    assert detect_from_pane_content(["⣷  Generating...", ">", busy.clone(), ""], manifest).status == .Some(.Busy)
+    assert detect_from_pane_content(["⣷  Generating...", busy.clone(), ">", idle.clone()], manifest).status == .Some(.Idle)
+    assert detect_from_pane_content(["Switch Model", "Search:"], manifest).status == .Some(.Busy)
+    assert detect_from_pane_content(["$ "], manifest).status == .Some(.Busy)
+
+    // Background task panel counts only running rows above the live footer
+    let running = "  \x1b[33m●\x1b[39m [14:49:57] start fixture \x1b[33mrunning\x1b[39m"
+    let completed = "  ● [14:49:00] finished fixture completed"
+    let bg_frame = [running.clone(), "─────", ">", "─────", completed.clone(), running, "─────", "$idle · 2 task(s) · /tasks"]
+    assert antigravity_background_task_count(bg_frame) == 1u64
+    assert detect_from_pane_content(bg_frame, manifest).status == .Some(.Idle)
+    let failed_frame = ["  ● [14:49:00] finished fixture failed", "─────", ">", "─────", completed, "  ● [14:49:57] start fixture failed", "─────", "$idle · 2 task(s) · /tasks"]
+    assert antigravity_background_task_count(failed_frame) == 0u64
+
+    // Permission card requires matching preview and resolves to 1 / 4
+    let perm = [
+        "Requesting permission for:",
+        "   printf first-command",
+        "",
+        "Run this command?",
+        "  1. Yes, run command",
+        "> 2. Yes, and always allow in this conversation",
+        "  3. Yes, and always allow (Persist to settings.json)",
+        "  4. No, cancel",
+        "",
+        "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+        busy.clone(),
+    ]
+    let perm_vec: Vec<str> = []
+    for r in perm { perm_vec.push(r.clone()) }
+    let perm_preview = std.text.join(perm_vec, "\n")
+    assert detect_from_pane_content(perm, manifest).status == .Some(.Permit)
+    let approve = resolve_permit_keys_from_lines(perm, manifest, .Approve, .Some(perm_preview.clone()))?
+    let deny = resolve_permit_keys_from_lines(perm, manifest, .Deny, .Some(perm_preview.clone()))?
+    assert approve.len() == 1u64 && approve[0u64] == "1"
+    assert deny.len() == 1u64 && deny[0u64] == "4"
+
+    let missing_preview = try {
+        let _ = resolve_permit_keys_from_lines(perm, manifest, .Approve, .None)?
+        ""
+    } catch {
+        PermitError { message } => message
+    }
+    assert missing_preview.contains("Antigravity permission preview changed")
+
+    // Native question vs picker
+    let q_frame = [
+        "Question 1/2: Which option?",
+        "",
+        "> 1. Blue",
+        "  2. Green",
+        "  3. Write-in...",
+        "",
+        "  ↑/↓ Navigate · enter Select · esc Skip",
+        busy.clone(),
+    ]
+    assert detect_from_pane_content(q_frame, manifest).status == .Some(.Question)
+    let picker = ["Switch Model", "> Gemini", "  ↑/↓ Navigate · enter Confirm", "Gemini · low"]
+    assert detect_from_pane_content(picker, manifest).status == .Some(.Busy)
+
+    // Full 38-row command card still fits within lines_from_bottom = 50
+    let big: Vec<str> = ["Requesting permission for:"]
+    for i in 0u64..16u64 { big.push("    command line $i") }
+    big.push("Run this command?")
+    big.push("  1. Yes, run command")
+    for _ in 0u64..8u64 { big.push("") }
+    big.push("  4. No, cancel")
+    for _ in 0u64..8u64 { big.push("") }
+    big.push("  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command")
+    big.push(busy)
+    assert big.len() == 38u64
+    assert detect_from_pane_content(big.view_of(), manifest).status == .Some(.Permit)
+    let big_preview = std.text.join(big.clone(), "\n")
+    let big_approve = resolve_permit_keys_from_lines(big.view_of(), manifest, .Approve, .Some(big_preview))?
+    assert big_approve.len() == 1u64 && big_approve[0u64] == "1"
+}

@@ -1,0 +1,180 @@
+namespace fleet.tui
+
+priv fn agent_glyph(agent_type: str, status: fleet.state.AgentStatus) -> str {
+    match agent_type {
+        "claude" => "✳",
+        "pi" => "π",
+        "codex" => "◆",
+        _ => fleet.state.status_display(status).icon,
+    }
+}
+
+priv fn agents_by_window(states: [fleet.state.AgentState]) -> Map<str, Vec<fleet.state.AgentState>> {
+    let by_win: Map<str, Vec<fleet.state.AgentState>> = Map.new()
+    for s in states {
+        if s.status == .Shell || s.status == .Down { continue }
+        let list: Vec<fleet.state.AgentState> = match by_win.lookup(s.window_id) {
+            .Some(existing) => existing,
+            .None => [],
+        }
+        list.push(s.clone())
+        by_win.insert(s.window_id.clone(), move list)
+    }
+    by_win
+}
+
+pub fn split_glyph(st: fleet.state.AgentState, window_agents: [fleet.state.AgentState]) -> str {
+    if window_agents.len() < 2u64 { return " " }
+    if window_agents.len() > 2u64 { return "⊞" }
+    let mate: Option<fleet.state.AgentState> = .None
+    for s in window_agents {
+        if s.pane_id != st.pane_id {
+            mate = .Some(s.clone())
+            break
+        }
+    }
+    let .Some(m) = mate else { return "⊞" }
+    let .Some(l) = st.pane_left else { return "⊞" }
+    let .Some(t) = st.pane_top else { return "⊞" }
+    let .Some(ml) = m.pane_left else { return "⊞" }
+    let .Some(mt) = m.pane_top else { return "⊞" }
+    if l != ml {
+        if l < ml { "◧" } else { "◨" }
+    } else if t < mt {
+        "⬒"
+    } else {
+        "⬓"
+    }
+}
+
+priv fn card_right_marker(st: fleet.state.AgentState, frame: u64, now_secs: i64) -> str {
+    match st.status {
+        .Idle | .Shell | .Down => "",
+        .Busy => working_frame(frame),
+        _ => "${fleet.state.status_display(st.status).icon} ${format_age_secs(st.ts, now_secs)}",
+    }
+}
+
+/// Apply selection background across the entire fitted row, re-injecting `sel_bg`
+/// after every `\x1b[...m` SGR sequence so resets don't drop the row highlight.
+priv fn highlight_card_line(line: str, cols: u64, selected: bool, c: fleet.terminal.ColorConfig) -> str {
+    let fitted = fleet.terminal.pad_ansi(fleet.terminal.truncate_ansi(line, cols), cols)
+    let sel_bg = c.sel_bg()
+    if !selected || sel_bg.is_empty() { return fitted }
+
+    let n = fitted.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    out.push_str(sel_bg)
+    let i: u64 = 0u64
+    while i < n {
+        let b = fitted.byte(i)
+        if b == 0x1bu8 && i + 1u64 < n && fitted.byte(i + 1u64) == 0x5bu8 {
+            let j = i + 2u64
+            while j < n && ((fitted.byte(j) >= 0x30u8 && fitted.byte(j) <= 0x39u8) || fitted.byte(j) == 0x3bu8) {
+                j += 1u64
+            }
+            if j < n && fitted.byte(j) == 0x6du8 {
+                out.push_str_range(fitted, i, (j + 1u64) - i)
+                out.push_str(sel_bg)
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.push_str(c.reset())
+    out.to_str() ?? fitted
+}
+
+pub fn build_card_lines(app: TuiApp, cols: u64, now_secs: i64, c: fleet.terminal.ColorConfig) -> LayoutLines {
+    let rows = app.dashboard_rows()
+    let selected_pane: Option<str> = match app.selected_state() {
+        .Some(s) => .Some(s.pane_id),
+        .None => .None,
+    }
+    let window_agents = agents_by_window(app.sorted_states().view_of())
+    let lines: Vec<str> = []
+    let states: Vec<Option<fleet.state.AgentState>> = []
+
+    for row in rows {
+        match row {
+            .Header { label, .. } => {
+                if !lines.is_empty() {
+                    lines.push("")
+                    states.push(.None)
+                }
+                let h_max = if cols > 1u64 { cols - 1u64 } else { 0u64 }
+                lines.push(fleet.terminal.truncate_ansi(" ${c.gray()}${fleet.terminal.truncate_width(label, h_max)}${c.reset()}", cols))
+                states.push(.None)
+            }
+            .Agent { state, grouped } => {
+                if !grouped {
+                    if !lines.is_empty() {
+                        lines.push("")
+                        states.push(.None)
+                    }
+                    let gl = app.group_label(state).label
+                    let h_max = if cols > 1u64 { cols - 1u64 } else { 0u64 }
+                    lines.push(fleet.terminal.truncate_ansi(" ${c.gray()}${fleet.terminal.truncate_width(gl, h_max)}${c.reset()}", cols))
+                    states.push(.None)
+                }
+
+                let selected = selected_pane == .Some(state.pane_id.clone())
+                let hovered = app.hover_pane_id == .Some(state.pane_id.clone())
+                let color = get_state_color(state.status, c)
+                let glyph = agent_glyph(state.agent_type, state.status)
+                let right = card_right_marker(state, app.spinner_frame, now_secs)
+                let right_w = fleet.terminal.visible_length(right)
+                let right_pad = if right_w > 0u64 { right_w + 1u64 } else { 1u64 }
+                let title_w = if cols > 5u64 + right_pad { cols - 5u64 - right_pad } else { 1u64 }
+                let raw_title = fleet.state.agent_session_name(state) ?? fleet.state.window_label(state)
+                let title = fleet.terminal.pad_ansi(fleet.terminal.truncate_width(raw_title, title_w), title_w)
+                let title_style = if state.status == .Permit || state.status == .Question {
+                    c.bold()
+                } else if state.status == .Idle {
+                    c.idle()
+                } else {
+                    ""
+                }
+                let hover_ul = if hovered { c.underline() } else { "" }
+                let tail = if right_w > 0u64 { " $color$right${c.reset()}" } else { " " }
+                let mark = if selected && c.sel_bg().is_empty() { "›" } else { " " }
+                let win_list: Vec<fleet.state.AgentState> = match window_agents.lookup(state.window_id) {
+                    .Some(l) => l,
+                    .None => [],
+                }
+                let split = split_glyph(state, win_list.view_of())
+                lines.push(highlight_card_line(
+                    "$mark${c.gray()}$split${c.reset()} $color$glyph${c.reset()} $title_style$hover_ul$title${c.reset()}$tail",
+                    cols,
+                    selected,
+                    c,
+                ))
+                states.push(.Some(state.clone()))
+
+                if selected {
+                    let detail_parts: Vec<str> = []
+                    if state.branch is .Some(b) && !b.is_empty() { detail_parts.push(b.clone()) }
+                    if !state.agent_type.is_empty() { detail_parts.push(state.agent_type.clone()) }
+                    let tool_or_lbl = match state.tool {
+                        .Some(t) if !t.is_empty() => t.clone(),
+                        _ => fleet.state.status_display(state.status).label,
+                    }
+                    if !tool_or_lbl.is_empty() { detail_parts.push(tool_or_lbl) }
+                    let detail = std.text.join(detail_parts, " · ")
+                    let d_max = if cols > 6u64 { cols - 6u64 } else { 1u64 }
+                    lines.push(highlight_card_line(
+                        "     ${c.gray()}${fleet.terminal.truncate_width(detail, d_max)}${c.reset()}",
+                        cols,
+                        true,
+                        c,
+                    ))
+                    states.push(.Some(state.clone()))
+                }
+            }
+        }
+    }
+
+    LayoutLines { lines: move lines, states: move states }
+}

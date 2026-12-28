@@ -1,0 +1,14 @@
+namespace fleet.tmux
+
+pub fn list_panes_result_via(mut client: TmuxControlClient) -> ListPanesResult fails { TmuxControlError } {
+    let stdout = client.run(list_panes_command())?
+    ListPanesResult { ok: true, panes: parse_panes_output(stdout) }
+}
+
+pub fn capture_pane_via(mut client: TmuxControlClient, pane_id: str, max_lines: u64, ansi: bool) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { TmuxControlError }
+{
+    let output = client.capture_pane(pane_id, ansi)?
+    process_capture_output(output, max_lines)
+}

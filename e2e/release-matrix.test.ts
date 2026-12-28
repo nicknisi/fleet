@@ -16,14 +16,14 @@ interface StringMap {
   [key: string]: string;
 }
 
-// bun compile target -> published tarball basename. Every platform we ship
+// Blood compile target -> published tarball basename. Every platform we ship
 // lives here; arm64 keeps the `arm64` token (like darwin-arm64) so mise's
 // github backend can match the host, while x64 is spelled `x86_64`.
 const EXPECTED: StringMap = {
-  'bun-darwin-arm64': 'fleet-darwin-arm64',
-  'bun-darwin-x64': 'fleet-darwin-x86_64',
-  'bun-linux-x64': 'fleet-linux-x86_64',
-  'bun-linux-arm64': 'fleet-linux-arm64',
+  'macos-arm64': 'fleet-darwin-arm64',
+  'macos-x64': 'fleet-darwin-x86_64',
+  'linux-x64': 'fleet-linux-x86_64',
+  'linux-arm64': 'fleet-linux-arm64',
 };
 
 function parseMatrix(): StringMap {
@@ -80,8 +80,8 @@ describe('release build matrix', () => {
 
   test('includes the Linux arm64 target with a mise-recognizable arm64 asset', () => {
     const matrix = parseMatrix();
-    expect(matrix['bun-linux-arm64']).toBe('fleet-linux-arm64');
-    expect(matrix['bun-linux-arm64']).toContain('arm64');
+    expect(matrix['linux-arm64']).toBe('fleet-linux-arm64');
+    expect(matrix['linux-arm64']).toContain('arm64');
   });
 });
 

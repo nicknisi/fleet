@@ -4,7 +4,17 @@
   "include-component-in-tag": false,
   "packages": {
     ".": {
-      "package-name": "fleet"
+      "package-name": "fleet",
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "package.blood"
+        },
+        {
+          "type": "generic",
+          "path": "src/cli/router.blood"
+        }
+      ]
     }
   }
 }

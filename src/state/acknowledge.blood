@@ -1,0 +1,29 @@
+namespace fleet.state
+
+priv fn is_ready_hook_state(state: str) -> bool {
+    state == "done" || state == "completed"
+}
+
+pub fn acknowledged_status(current: std.json.Value, now: i64) -> Option<std.json.Value> {
+    let state = fleet.json.get_str(current, "state") ?? ""
+    if !is_ready_hook_state(state) { return .None }
+    fleet.json.update_object(
+        current,
+        [
+            ("state", std.json.Value.Str { value: "idle" }),
+            ("ts", std.json.Value.from_i64(now)),
+        ],
+    )
+}
+
+pub struct AckPlan {
+    pub status: Option<std.json.Value>,
+    pub append_ack: bool,
+}
+
+pub fn acknowledge_plan(current: std.json.Value, recent_events: [EventEntry], now: i64) -> AckPlan {
+    AckPlan {
+        status: acknowledged_status(current, now),
+        append_ack: derive_status_from_events(recent_events) == .Some(.Done),
+    }
+}

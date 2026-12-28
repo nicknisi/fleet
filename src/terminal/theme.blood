@@ -1,0 +1,428 @@
+namespace fleet.terminal
+
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+@derive(Eq, Show)
+pub struct PaletteError {
+    pub message: str,
+}
+
+priv fn ansi_foreground_code(name: str) -> Option<u8> {
+    match name {
+        "black" => .Some(30u8),
+        "red" => .Some(31u8),
+        "green" => .Some(32u8),
+        "yellow" => .Some(33u8),
+        "blue" => .Some(34u8),
+        "magenta" => .Some(35u8),
+        "cyan" => .Some(36u8),
+        "white" => .Some(37u8),
+        "bright-black" => .Some(90u8),
+        "bright-red" => .Some(91u8),
+        "bright-green" => .Some(92u8),
+        "bright-yellow" => .Some(93u8),
+        "bright-blue" => .Some(94u8),
+        "bright-magenta" => .Some(95u8),
+        "bright-cyan" => .Some(96u8),
+        "bright-white" => .Some(97u8),
+        _ => .None,
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 0x30u8 && b <= 0x39u8 { return .Some(b - 0x30u8) }
+    if b >= 0x61u8 && b <= 0x66u8 { return .Some(b - 0x61u8 + 10u8) }
+    if b >= 0x41u8 && b <= 0x46u8 { return .Some(b - 0x41u8 + 10u8) }
+    .None
+}
+
+priv fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let .Some(h) = hex_nibble(hi) else { return .None }
+    let .Some(l) = hex_nibble(lo) else { return .None }
+    .Some(h * 16u8 + l)
+}
+
+pub fn parse_theme_color_str(value: str) -> ThemeColor fails { PaletteError } {
+    if ansi_foreground_code(value) is .Some(code) {
+        return ThemeColor.Ansi { code }
+    }
+    if value.len() == 7u64 && value.byte(0u64) == 0x23u8 {
+        if parse_hex_byte(value.byte(1u64), value.byte(2u64)) is .Some(r)
+            && parse_hex_byte(value.byte(3u64), value.byte(4u64)) is .Some(g)
+            && parse_hex_byte(value.byte(5u64), value.byte(6u64)) is .Some(b)
+        {
+            return ThemeColor.Rgb { r, g, b }
+        }
+    }
+    let quoted = fleet.json.quote_str(value)
+    fail PaletteError { message: "unsupported color $quoted" }
+}
+
+priv fn parse_toml_color(key: str, val: toml.Value) -> ThemeColor fails { PaletteError } {
+    match val {
+        .Str { v } => {
+            try { parse_theme_color_str(v)? } catch {
+                PaletteError { message } => {
+                    let qk = fleet.json.quote_str(key)
+                    fail PaletteError { message: "invalid $qk: $message" }
+                }
+            }
+        }
+        _ => {
+            let qk = fleet.json.quote_str(key)
+            fail PaletteError { message: "invalid $qk: color values must be strings" }
+        }
+    }
+}
+
+priv fn is_state_color_key_name(key: str) -> bool {
+    match key {
+        "permit" | "question" | "done" | "busy" | "idle" | "shell" | "down" => true,
+        _ => false,
+    }
+}
+
+pub fn parse_state_palette_toml(doc: toml.Value) -> StatePalette fails { PaletteError } {
+    let .Table { entries } = doc else {
+        fail PaletteError { message: "theme must contain a [colors] table" }
+    }
+    let colors_idx: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        if entries[i].key == "colors" {
+            colors_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ci) = colors_idx else {
+        fail PaletteError { message: "theme must contain a [colors] table" }
+    }
+    let .Table { entries: color_entries } = entries[ci].value else {
+        fail PaletteError { message: "theme must contain a [colors] table" }
+    }
+
+    for entry in color_entries {
+        if !is_state_color_key_name(entry.key) {
+            let qk = fleet.json.quote_str(entry.key)
+            fail PaletteError { message: "unknown color key $qk" }
+        }
+    }
+
+    let permit: Option<ThemeColor> = .None
+    let question: Option<ThemeColor> = .None
+    let done: Option<ThemeColor> = .None
+    let busy: Option<ThemeColor> = .None
+    let idle: Option<ThemeColor> = .None
+    let shell: Option<ThemeColor> = .None
+    let down: Option<ThemeColor> = .None
+
+    for entry in color_entries {
+        let parsed = parse_toml_color(entry.key, entry.value)?
+        match entry.key {
+            "permit" => permit = .Some(parsed),
+            "question" => question = .Some(parsed),
+            "done" => done = .Some(parsed),
+            "busy" => busy = .Some(parsed),
+            "idle" => idle = .Some(parsed),
+            "shell" => shell = .Some(parsed),
+            "down" => down = .Some(parsed),
+            _ => (),
+        }
+    }
+
+    let .Some(p_permit) = permit else { fail PaletteError { message: "missing color \"permit\"" } }
+    let .Some(p_question) = question else { fail PaletteError { message: "missing color \"question\"" } }
+    let .Some(p_done) = done else { fail PaletteError { message: "missing color \"done\"" } }
+    let .Some(p_busy) = busy else { fail PaletteError { message: "missing color \"busy\"" } }
+    let .Some(p_idle) = idle else { fail PaletteError { message: "missing color \"idle\"" } }
+    let .Some(p_shell) = shell else { fail PaletteError { message: "missing color \"shell\"" } }
+    let .Some(p_down) = down else { fail PaletteError { message: "missing color \"down\"" } }
+
+    StatePalette {
+        permit: p_permit,
+        question: p_question,
+        done: p_done,
+        busy: p_busy,
+        idle: p_idle,
+        shell: p_shell,
+        down: p_down,
+    }
+}
+
+pub fn parse_state_palette_str(toml_text: str) -> StatePalette fails { PaletteError } {
+    let doc = try { toml.parse(toml_text)? } catch {
+        e => fail PaletteError { message: "$e" }
+    }
+    parse_state_palette_toml(doc)?
+}
+
+pub fn resolve_theme_path(xdg_config_home: Option<str>, home: str) -> str {
+    let base = match xdg_config_home {
+        .Some(v) if !v.is_empty() => v,
+        _ => std.path.join(home, ".config"),
+    }
+    std.path.join(std.path.join(base, "fleet"), "theme.toml")
+}
+
+pub fn load_custom_state_palette_from(path: str) -> (Option<StatePalette>, Option<str>) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return (.None, .None) }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return (.None, .Some("fleet: invalid state palette at $path: unreadable file")),
+        std.Malformed { .. } => return (.None, .Some("fleet: invalid state palette at $path: invalid UTF-8")),
+    }
+    try {
+        let pal = parse_state_palette_str(text)?
+        (.Some(pal), .None)
+    } catch {
+        PaletteError { message } => (.None, .Some("fleet: invalid state palette at $path: $message"))
+    }
+}
+
+pub fn load_custom_state_palette() -> Option<StatePalette> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = resolve_theme_path(std.sys.Env.var("XDG_CONFIG_HOME"), home)
+    let (pal, warn) = load_custom_state_palette_from(path)
+    if warn is .Some(msg) {
+        std.sys.Stdio.eprintln(msg)
+    }
+    pal
+}
+
+priv struct Osc11Match {
+    start: u64,
+    end: u64,
+    rgb: Rgb,
+}
+
+priv fn scale_hex_component(bytes: [u8], start: u64, end: u64) -> Option<u8> {
+    let len = end - start
+    if len == 0u64 || len > 4u64 { return .None }
+    let val: u64 = 0u64
+    let max_val: u64 = 1u64
+    for i in start..end {
+        let .Some(d) = hex_nibble(bytes[i]) else { return .None }
+        val = val * 16u64 + d.to_u64()
+        max_val = max_val * 16u64
+    }
+    let denom = (max_val - 1u64).to_f64()
+    let scaled = (val.to_f64() / denom) * 255.0
+    .Some((scaled + 0.5).to_u64().to_u8())
+}
+
+priv fn find_osc11_reply(data: [u8]) -> Option<Osc11Match> {
+    // Pattern: \x1b]11;rgb:<1-4 hex>/<1-4 hex>/<1-4 hex>(\x07|\x1b\\)
+    let prefix = b"\x1b]11;rgb:"
+    let n = data.len()
+    let i: u64 = 0u64
+    while i + prefix.len() < n {
+        let matched = true
+        for k in 0u64..prefix.len() {
+            if data[i + k] != prefix[k] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let p = i + prefix.len()
+            let r_start = p
+            while p < n && hex_nibble(data[p]).is_some() { p += 1u64 }
+            let r_end = p
+            if r_end > r_start && r_end - r_start <= 4u64 && p < n && data[p] == 0x2fu8 {
+                p += 1u64
+                let g_start = p
+                while p < n && hex_nibble(data[p]).is_some() { p += 1u64 }
+                let g_end = p
+                if g_end > g_start && g_end - g_start <= 4u64 && p < n && data[p] == 0x2fu8 {
+                    p += 1u64
+                    let b_start = p
+                    while p < n && hex_nibble(data[p]).is_some() { p += 1u64 }
+                    let b_end = p
+                    if b_end > b_start && b_end - b_start <= 4u64 {
+                        let term_end: Option<u64> = if p < n && data[p] == 0x07u8 {
+                            .Some(p + 1u64)
+                        } else if p + 1u64 < n && data[p] == 0x1bu8 && data[p + 1u64] == 0x5cu8 {
+                            .Some(p + 2u64)
+                        } else {
+                            .None
+                        }
+                        if term_end is .Some(end_pos) {
+                            if scale_hex_component(data, r_start, r_end) is .Some(r)
+                                && scale_hex_component(data, g_start, g_end) is .Some(g)
+                                && scale_hex_component(data, b_start, b_end) is .Some(b)
+                            {
+                                return .Some(Osc11Match { start: i, end: end_pos, rgb: Rgb { r, g, b } })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn parse_osc11_reply(data: [u8]) -> Option<Rgb> {
+    match find_osc11_reply(data) {
+        .Some(m) => .Some(m.rgb),
+        .None => .None,
+    }
+}
+
+pub fn strip_osc11_reply(data: [u8]) -> Vec<u8> {
+    let .Some(m) = find_osc11_reply(data) else {
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        out.push_bytes(data)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    if m.start > 0u64 {
+        out.push_bytes(data[0u64..m.start])
+    }
+    if m.end < data.len() {
+        out.push_bytes(data[m.end..data.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn luminance(c: Rgb) -> f64 {
+    (0.2126 * c.r.to_f64() + 0.7152 * c.g.to_f64() + 0.0722 * c.b.to_f64()) / 255.0
+}
+
+pub fn mode_from_background(c: Rgb) -> ThemeMode {
+    if luminance(c) < 0.5 { .Dark } else { .Light }
+}
+
+pub fn mode_from_color_fg_bg(value: str) -> Option<ThemeMode> {
+    let parts = value.split(";")
+    if parts.is_empty() { return .None }
+    let last = parts[parts.len() - 1u64].trim()
+    let bg = std.num.parse_u64(last) catch { _ => return .None }
+    if bg <= 6u64 || bg == 8u64 { .Some(.Dark) } else { .Some(.Light) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MacAppearance {
+    Dark,
+    Light,
+}
+
+pub struct ThemeSignals {
+    pub env_theme: Option<str> = .None,
+    pub tmux_option: Option<str> = .None,
+    pub osc_background: Option<Rgb> = .None,
+    pub color_fg_bg: Option<str> = .None,
+    pub mac_appearance: Option<MacAppearance> = .None,
+    pub custom_palette: Option<StatePalette> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThemeSelection {
+    Mode { mode: ThemeMode },
+    Palette { palette: StatePalette },
+}
+
+pub struct ThemeStartup {
+    pub env_theme: Option<str>,
+    pub tmux_option: Option<str>,
+    pub custom_palette: Option<StatePalette>,
+}
+
+priv fn parse_mode_str(s: Option<str>) -> Option<ThemeMode> {
+    match s {
+        .Some("light") => .Some(.Light),
+        .Some("dark") => .Some(.Dark),
+        _ => .None,
+    }
+}
+
+pub fn explicit_theme_mode(env_theme: Option<str>, tmux_option: Option<str>) -> Option<ThemeMode> {
+    if parse_mode_str(env_theme) is .Some(m) { return .Some(m) }
+    parse_mode_str(tmux_option)
+}
+
+pub fn resolve_theme_mode(s: ThemeSignals) -> ThemeMode {
+    if parse_mode_str(s.env_theme) is .Some(m) { return m }
+    if parse_mode_str(s.tmux_option) is .Some(m) { return m }
+    if s.osc_background is .Some(bg) { return mode_from_background(bg) }
+    if s.color_fg_bg is .Some(fgbg) {
+        if mode_from_color_fg_bg(fgbg) is .Some(m) { return m }
+    }
+    if s.mac_appearance is .Some(mac) {
+        return match mac {
+            .Dark => .Dark,
+            .Light => .Light,
+        }
+    }
+    .Dark
+}
+
+pub fn resolve_theme_selection(s: ThemeSignals) -> ThemeSelection {
+    if parse_mode_str(s.env_theme) is .Some(m) { return ThemeSelection.Mode { mode: m } }
+    if parse_mode_str(s.tmux_option) is .Some(m) { return ThemeSelection.Mode { mode: m } }
+    if s.custom_palette is .Some(pal) { return ThemeSelection.Palette { palette: pal } }
+    ThemeSelection.Mode { mode: resolve_theme_mode(s) }
+}
+
+pub fn should_query_osc(
+    tmux_env: Option<str>,
+    env_theme: Option<str>,
+    tmux_option: Option<str>,
+    custom_palette: Option<StatePalette>,
+) -> bool {
+    if parse_mode_str(env_theme).is_some() { return false }
+    if parse_mode_str(tmux_option).is_some() { return false }
+    if custom_palette.is_some() { return false }
+    match tmux_env {
+        .Some(v) if !v.is_empty() => false,
+        _ => true,
+    }
+}
+
+pub fn read_mac_appearance() -> Option<MacAppearance> needs { std.sys.Process } {
+    if std.os.target_os() != 1u8 { return .None }
+    let cmd = std.sys.Command {
+        program: "defaults",
+        args: ["read", "-g", "AppleInterfaceStyle"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 2_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            if out.stdout.trim() == "Dark" { .Some(.Dark) } else { .Some(.Light) }
+        }
+        _ => .Some(.Light),
+    }
+}
+
+pub fn prepare_theme(tmux_option: Option<str>) -> ThemeStartup needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let env_theme = std.sys.Env.var("FLEET_THEME")
+    let custom: Option<StatePalette> = if explicit_theme_mode(env_theme, tmux_option).is_some() {
+        .None
+    } else {
+        load_custom_state_palette()
+    }
+    ThemeStartup {
+        env_theme,
+        tmux_option: tmux_option.clone(),
+        custom_palette: custom,
+    }
+}
+
+pub const OSC11_QUERY: str = "\x1b]11;?\x07"
+pub const OSC11_TIMEOUT_MS: u64 = 150u64
+
+pub fn apply_theme_selection(mut colors: ColorConfig, selection: ThemeSelection) {
+    match selection {
+        .Palette { palette } => colors.set_state_palette(palette),
+        .Mode { mode } => colors.set_theme_mode(mode),
+    }
+}

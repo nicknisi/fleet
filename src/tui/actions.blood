@@ -1,0 +1,238 @@
+namespace fleet.tui
+
+pub const ANSWER_CAPTURE_LINES: u64 = 60u64
+
+priv fn drop_last_char(s: str) -> str {
+    if s.is_empty() { return "" }
+    let prev = std.text.char_start_before(s, s.len())
+    s[0u64..prev].clone()
+}
+
+pub fn handle_send_input(
+    mut app: TuiApp,
+    key: fleet.terminal.KeyEvent,
+    mut eng: fleet.state.RefreshEngine,
+    dirs: [fleet.agents.AgentDir],
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match key {
+        .Escape => app.exit_send(),
+        .Backspace => app.send_buffer = drop_last_char(app.send_buffer),
+        .Char { ch } => app.send_buffer.push(ch),
+        .Enter => {
+            if app.send_buffer.is_empty() { return }
+            let .Some(target) = app.action_target else {
+                app.action_error = .Some("No send target. Draft kept; inspect target before retry.")
+                return
+            }
+            let verified = try { eng.refresh_action_state(target, dirs)? } catch {
+                fleet.state.ActionVerifyError { message } => {
+                    app.action_error = .Some("$message. Draft kept; inspect target before retry.")
+                    return
+                }
+            }
+            let check = can_send_to(verified)
+            if !check.ok {
+                app.action_error = .Some("${check.reason}. Draft kept; inspect target before retry.")
+                return
+            }
+            try {
+                if verified.agent_type == "agy" {
+                    fleet.tmux.send_keys_guarded(verified.pane_id, app.send_buffer, verified.pane_pid, .Some("agy"))?
+                } else {
+                    fleet.tmux.send_keys(target.pane_id, app.send_buffer)?
+                }
+                app.exit_send()
+            } catch {
+                fleet.tmux.TmuxError { message } => {
+                    app.action_error = .Some("$message. Draft kept; inspect target before retry.")
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
+pub fn handle_kill_confirm_input(
+    mut app: TuiApp,
+    key: fleet.terminal.KeyEvent,
+    mut eng: fleet.state.RefreshEngine,
+    dirs: [fleet.agents.AgentDir],
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if key == (fleet.terminal.KeyEvent.Char { ch: "y" }) {
+        if app.action_target is .Some(target) {
+            let err_msg: Option<str> = try {
+                let verified = eng.refresh_action_state(target, dirs)?
+                let check = can_kill_session(verified)
+                if !check.ok {
+                    .Some(check.reason)
+                } else {
+                    try {
+                        fleet.tmux.kill_pane(target.pane_id)?
+                        .None
+                    } catch {
+                        fleet.tmux.TmuxError { message } => .Some(message)
+                    }
+                }
+            } catch {
+                fleet.state.ActionVerifyError { message } => .Some(message)
+            }
+            if err_msg is .Some(m) { app.action_error = .Some(m) }
+        } else {
+            app.action_error = .Some("No kill target")
+        }
+    }
+    app.exit_kill_confirm()
+}
+
+pub fn handle_passthrough_input(mut app: TuiApp, data: [u8]) needs { std.sys.Env, std.sys.Process } {
+    if data.len() == 1u64 && data[0u64] == 0x1bu8 {
+        app.exit_passthrough()
+        return
+    }
+    let .Some(target) = app.action_state() else {
+        app.exit_passthrough()
+        app.action_error = .Some("Passthrough target disappeared or changed")
+        return
+    }
+    let expected_cmd: Option<str> = if target.agent_type == "agy" { .Some("agy") } else { .None }
+    try {
+        fleet.tmux.send_raw_key_guarded(target.pane_id, data, target.pane_pid, expected_cmd)?
+    } catch {
+        fleet.tmux.TmuxError { message } => {
+            app.exit_passthrough()
+            app.action_error = .Some(message)
+        }
+    }
+}
+
+pub fn try_enter_answer(mut app: TuiApp) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if app.mode == .Send && !app.send_buffer.is_empty() { return false }
+    let target = if app.mode == .Send { app.action_state() } else { app.selected_state() }
+    let .Some(t) = target else { return false }
+    if !supports_question_answer(t.agent_type) { return false }
+
+    let lines = try { fleet.tmux.capture_pane(t.pane_id, ANSWER_CAPTURE_LINES)? } catch {
+        fleet.tmux.TmuxError { message } => {
+            app.action_error = .Some(message)
+            return true
+        }
+    }
+    let .Some(kind) = question_kind(t.agent_type, lines.view_of()) else { return false }
+    if kind == .Queued {
+        let valid_pid = match t.pane_pid {
+            .Some(pid) => pid > 0u64,
+            .None => false,
+        }
+        if !valid_pid {
+            app.action_error = .Some("Cannot verify the question process")
+            return true
+        }
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    app.enter_answer(.Some(t.clone()), kind == .Queued, now_ms)
+    if kind == .Queued {
+        try {
+            fleet.tmux.send_raw_key(t.pane_id, b"\x1b[1;2D", t.pane_pid)?
+        } catch {
+            fleet.tmux.TmuxError { message } => {
+                app.exit_answer()
+                app.action_error = .Some(message)
+            }
+        }
+    }
+    true
+}
+
+pub fn refresh_answer_epoch(mut app: TuiApp, lines: [str], now_ms: i64, epoch: u64) {
+    if app.mode != .Answer || epoch != app.answer_epoch { return }
+    let target = app.action_state()
+    let kind: Option<QuestionKind> = match target {
+        .Some(t) => question_kind(t.agent_type, lines),
+        .None => .None,
+    }
+    if kind == .Some(.Form) {
+        app.answer_opening_at_ms = .None
+        app.answer_redraw_at_ms = .None
+        return
+    }
+    if target.is_some() {
+        if app.answer_opening_at_ms is .Some(opened) && (now_ms - opened) < 3000i64 {
+            return
+        }
+    }
+    // Between Codex questions the panel can temporarily disappear or collapse.
+    // Keep ownership briefly without forwarding input; one fixed deadline also
+    // returns to Fleet when the last question has closed.
+    if target is .Some(t) && t.agent_type == "codex" && app.answer_opening_at_ms.is_none() {
+        if app.answer_redraw_at_ms.is_none() {
+            app.answer_redraw_at_ms = .Some(now_ms)
+        }
+        if app.answer_redraw_at_ms is .Some(rd) && (now_ms - rd) < 1000i64 {
+            return
+        }
+    }
+    let timed_out = app.answer_opening_at_ms.is_some()
+    app.exit_answer()
+    if timed_out {
+        app.action_error = .Some("Question did not open; try S again")
+    }
+}
+
+pub fn refresh_answer(mut app: TuiApp, lines: [str], now_ms: i64) {
+    let ep = app.answer_epoch
+    refresh_answer_epoch(mut app, lines, now_ms, ep)
+}
+
+pub fn handle_answer_input(mut app: TuiApp, data: [u8]) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let has_ctrl_c = false
+    for b in data {
+        if b == 0x03u8 { has_ctrl_c = true; break }
+    }
+    let has_esc = false
+    for k in fleet.terminal.parse_key_events(data) {
+        if k == .Escape { has_esc = true; break }
+    }
+    if has_ctrl_c || has_esc {
+        app.exit_answer()
+        return
+    }
+    let .Some(target) = app.action_state() else {
+        app.exit_answer()
+        app.action_error = .Some("Question target disappeared or changed")
+        return
+    }
+    app.answer_epoch += 1u64
+    let lines = try { fleet.tmux.capture_pane(target.pane_id, ANSWER_CAPTURE_LINES)? } catch {
+        fleet.tmux.TmuxError { message } => {
+            app.exit_answer()
+            app.action_error = .Some(message)
+            return
+        }
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    refresh_answer(mut app, lines.view_of(), now_ms)
+    if app.mode != .Answer || question_kind(target.agent_type, lines.view_of()) != .Some(.Form) { return }
+
+    let focus: CodexInputFocus = if target.agent_type == "codex" {
+        let vis = try { fleet.tmux.pane_cursor_visible(target.pane_id)? } catch {
+            fleet.tmux.TmuxError { message } => {
+                app.exit_answer()
+                app.action_error = .Some(message)
+                return
+            }
+        }
+        codex_input_focus(lines.view_of(), vis)
+    } else {
+        .Editing
+    }
+
+    let pref = app.answer_input.prefix(data, focus)
+    try {
+        fleet.tmux.send_raw_key(target.pane_id, pref.view_of(), target.pane_pid)?
+    } catch {
+        fleet.tmux.TmuxError { message } => {
+            app.exit_answer()
+            app.action_error = .Some(message)
+        }
+    }
+}

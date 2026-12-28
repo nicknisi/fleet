@@ -1,0 +1,237 @@
+namespace fleet.tui
+
+@derive(Copy, Eq, Show)
+pub struct PreviewCursor {
+    pub row: u64,
+    pub col: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RawCursor {
+    pub x: u64,
+    pub y: u64,
+}
+
+@derive(Eq, Show)
+pub struct PreviewSnapshot {
+    pub pane_id: str,
+    pub screen: str,
+    pub cursor: Option<RawCursor>,
+    pub at_ms: i64,
+}
+
+@derive(Eq, Show)
+pub struct PreviewRender {
+    pub lines: Vec<str>,
+    pub cursor: Option<PreviewCursor>,
+}
+
+@derive(Eq, Show)
+pub struct PreviewError {
+    pub message: str,
+}
+
+priv fn valid_preview_pane(pane_id: str) -> bool {
+    if pane_id.len() < 2u64 || pane_id.byte(0u64) != 0x25u8 { return false }
+    for i in 1u64..pane_id.len() {
+        let b = pane_id.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return false }
+    }
+    true
+}
+
+priv fn parse_cursor_xy(text: str) -> Option<RawCursor> {
+    let trimmed = text.trim()
+    let comma = trimmed.find(",") catch { _ => return .None }
+    let x = std.num.parse_u64(trimmed[0u64..comma]) catch { _ => return .None }
+    let y = std.num.parse_u64(trimmed[(comma + 1u64)..trimmed.len()]) catch { _ => return .None }
+    .Some(RawCursor { x, y })
+}
+
+pub fn read_preview_fork(pane_id: str) -> PreviewSnapshot
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock }
+    fails { PreviewError }
+{
+    if !valid_preview_pane(pane_id) {
+        fail PreviewError { message: "Invalid preview target" }
+    }
+    let format = "#{cursor_x},#{cursor_y}"
+    let res = fleet.tmux.tmux([
+        "capture-pane",
+        "-e",
+        "-p",
+        "-t",
+        pane_id.clone(),
+        ";",
+        "display-message",
+        "-p",
+        "-t",
+        pane_id.clone(),
+        format,
+    ])
+    if res.exit_code != 0i32 {
+        fail PreviewError { message: "Preview unavailable" }
+    }
+    let trimmed_end = trim_end_str(res.stdout)
+    // Also strip trailing newlines like JS trimEnd
+    while trimmed_end.ends_with("\n") || trimmed_end.ends_with("\r") {
+        trimmed_end = trimmed_end[0u64..(trimmed_end.len() - 1u64)].clone()
+    }
+    let lines = trimmed_end.split("\n")
+    let cursor_text = try { lines.pop()? } catch { _ => "" }
+    let screen = "${std.text.join(lines, "\n")}\n"
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    PreviewSnapshot {
+        pane_id: pane_id.clone(),
+        screen,
+        cursor: parse_cursor_xy(cursor_text),
+        at_ms: now_ms,
+    }
+}
+
+pub fn read_preview_via(
+    pane_id: str,
+    mut client: fleet.tmux.TmuxControlClient,
+) -> PreviewSnapshot
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { fleet.tmux.TmuxControlError }
+{
+    let screen = client.capture_pane(pane_id, true)?
+    let cursor_text = client.run("display-message -p -t $pane_id '#{cursor_x},#{cursor_y}'")?
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    PreviewSnapshot {
+        pane_id: pane_id.clone(),
+        screen,
+        cursor: parse_cursor_xy(cursor_text),
+        at_ms: now_ms,
+    }
+}
+
+pub fn preview_actions(state: fleet.state.AgentState, c: fleet.terminal.ColorConfig) -> str {
+    match state.status {
+        .Permit => "${chip("y", c)} ${c.done()}approve${c.reset()}  ${chip("n", c)} ${c.red()}deny${c.reset()}  ${chip("i", c)} ${c.gray()}passthrough${c.reset()}",
+        .Question => if answers_question_in_place(state) {
+            "${chip("s", c)} ${c.gray()}answer${c.reset()}  ${chip("i", c)} ${c.gray()}passthrough${c.reset()}"
+        } else {
+            "${chip("i", c)} ${c.gray()}answer inline${c.reset()}"
+        },
+        .Done | .Idle => "${chip("i", c)} ${c.gray()}passthrough${c.reset()}  ${chip("s", c)} ${c.gray()}send prompt${c.reset()}",
+        .Busy => "${chip("i", c)} ${c.gray()}passthrough${c.reset()}",
+        _ => "",
+    }
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 0x61u8 && b <= 0x7au8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn render_preview_with_cursor(
+    state: fleet.state.AgentState,
+    width: u64,
+    height: u64,
+    passthrough: bool,
+    frame: u64,
+    snapshot: Option<PreviewSnapshot>,
+    live_tag: str,
+    c: fleet.terminal.ColorConfig,
+) -> PreviewRender {
+    let lines: Vec<str> = []
+    let display = fleet.state.status_display(state.status)
+
+    let tasks = match state.background_task_count {
+        .Some(n) if n > 0u64 => " · ⧖$n background",
+        _ => "",
+    }
+    let mode_tag = if passthrough { " ${c.cyan()}● $live_tag${c.reset()}" } else { "" }
+    let name_info = match fleet.state.agent_session_name(state) {
+        .Some(n) => " · $n",
+        .None => "",
+    }
+    let title = "${state_icon(state.status, frame, c)} ${fleet.state.where_label(state)} · ${to_ascii_upper(display.label)}$tasks$name_info"
+    let title_with_mode = if !mode_tag.is_empty() {
+        let mode_w = fleet.terminal.visible_length(mode_tag)
+        let title_budget = if width > mode_w { width - mode_w } else { 0u64 }
+        "${fleet.terminal.truncate_ansi(title, title_budget)}$mode_tag"
+    } else {
+        title
+    }
+    let tool_info = match state.tool {
+        .Some(t) => " · $t",
+        .None => "",
+    }
+    let port_info: str = if !state.ports.is_empty() {
+        let ps: Vec<str> = []
+        for p in state.ports { ps.push("$p") }
+        " · ⌁${std.text.join(ps, ",")}"
+    } else {
+        ""
+    }
+    lines.push(fleet.terminal.truncate_ansi("${c.bold()}$title_with_mode${c.reset()}${c.gray()}$tool_info$port_info${c.reset()}", width))
+    lines.push("${c.gray()}${fleet.terminal.repeat_char("─", width)}${c.reset()}")
+
+    let has_actions = !passthrough
+    let action_line = if has_actions { preview_actions(state, c) } else { "" }
+    let reserve_bottom: u64 = if has_actions && !action_line.is_empty() { 2u64 } else { 0u64 }
+    let max_content: u64 = if height > 2u64 + reserve_bottom { height - 2u64 - reserve_bottom } else { 0u64 }
+
+    let pane_lines: Vec<str> = []
+    let cursor: Option<PreviewCursor> = .None
+    match snapshot {
+        .Some(snap) if snap.pane_id == state.pane_id => {
+            if passthrough && max_content == 0u64 {
+                pane_lines = []
+            } else if passthrough {
+                let cy: Option<u64> = match snap.cursor {
+                    .Some(rc) => .Some(rc.y),
+                    .None => .None,
+                }
+                let aligned = fleet.tmux.process_capture_aligned(snap.screen, max_content, cy)
+                pane_lines = aligned.lines
+                if snap.cursor is .Some(pc) {
+                    if pc.y >= aligned.dropped_top {
+                        let content_row = pc.y - aligned.dropped_top
+                        if content_row < pane_lines.len() && pc.x < width {
+                            cursor = .Some(PreviewCursor { row: 2u64 + content_row, col: pc.x })
+                        }
+                    }
+                }
+            } else {
+                let lim = std.num.max(1u64, max_content)
+                pane_lines = fleet.tmux.process_capture_output(snap.screen, lim)
+            }
+        }
+        _ => {
+            pane_lines = ["${c.gray()}Loading preview…${c.reset()}"]
+        }
+    }
+
+    for line in pane_lines {
+        lines.push(fleet.terminal.truncate_ansi(line, width))
+    }
+
+    let target_len = if height > reserve_bottom { height - reserve_bottom } else { 0u64 }
+    while lines.len() < target_len {
+        lines.push("")
+    }
+
+    if reserve_bottom > 0u64 {
+        lines.push("${c.gray()}${fleet.terminal.repeat_char("─", width)}${c.reset()}")
+        lines.push(fleet.terminal.truncate_ansi(action_line, width))
+    }
+
+    let capped: Vec<str> = []
+    let lim = std.num.min(lines.len(), height)
+    for i in 0u64..lim {
+        capped.push(lines[i].clone())
+    }
+    PreviewRender { lines: move capped, cursor }
+}

@@ -1,0 +1,17 @@
+Package {
+    name: "fleet"
+    version: "0.32.1" // x-release-please-version
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "fleet.main"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

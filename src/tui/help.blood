@@ -1,0 +1,31 @@
+namespace fleet.tui
+
+pub fn render_help(c: fleet.terminal.ColorConfig) -> Vec<str> {
+    [
+        "",
+        "${c.bold()}  Fleet — Keybindings${c.reset()}",
+        "",
+        "  ${c.yellow_bold()}↑/↓ or j/k${c.reset()}${c.gray()}  Navigate sessions${c.reset()}",
+        "  ${c.yellow_bold()}Enter${c.reset()}${c.gray()}       Switch to session${c.reset()}",
+        "  ${c.yellow_bold()}n${c.reset()}${c.gray()}           Jump to next waiting agent${c.reset()}",
+        "  ${c.yellow_bold()}p${c.reset()}${c.gray()}           Toggle preview pane${c.reset()}",
+        "  ${c.yellow_bold()}s${c.reset()}${c.gray()}           Send prompt to session${c.reset()}",
+        "  ${c.gray()}              (answers a Claude or Codex question in place; Esc keeps it open)${c.reset()}",
+        "  ${c.yellow_bold()}/${c.reset()}${c.gray()}           Filter sessions by name${c.reset()}",
+        "  ${c.yellow_bold()}x${c.reset()}${c.gray()}           Kill selected session (asks to confirm)${c.reset()}",
+        "  ${c.yellow_bold()}R${c.reset()}${c.gray()}           Rename selected session${c.reset()}",
+        "  ${c.yellow_bold()}g${c.reset()}${c.gray()}           Toggle repo-group view (sibling worktrees)${c.reset()}",
+        "  ${c.yellow_bold()}d${c.reset()}${c.gray()}           Show state provenance (why this state?)${c.reset()}",
+        "  ${c.yellow_bold()}?${c.reset()}${c.gray()}           This help${c.reset()}",
+        "  ${c.yellow_bold()}q or Esc${c.reset()}${c.gray()}    Quit${c.reset()}",
+        "",
+        "  ${c.bold()}Preview Quick Actions${c.reset()}",
+        "",
+        "  ${c.yellow_bold()}i${c.reset()}${c.gray()}           Enter passthrough (forward keys to pane)${c.reset()}",
+        "  ${c.yellow_bold()}y${c.reset()}${c.gray()}           Approve permission prompt${c.reset()}",
+        "  ${c.yellow_bold()}n${c.reset()}${c.gray()}           Deny permission prompt (or next agent)${c.reset()}",
+        "  ${c.yellow_bold()}Esc${c.reset()}${c.gray()}         Exit passthrough mode${c.reset()}",
+        "",
+        "  ${c.gray()}Press any key to close${c.reset()}",
+    ]
+}

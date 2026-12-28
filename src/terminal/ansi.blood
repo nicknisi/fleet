@@ -1,0 +1,192 @@
+namespace fleet.terminal
+
+pub fn repeat_char(ch: str, count: u64) -> str {
+    if count == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(ch.len() * count)
+    for _ in 0u64..count {
+        out.push_str(ch)
+    }
+    out.to_str() ?? ""
+}
+
+/// Strip CSI sequences (`ESC [ params intermediates final`) and OSC strings
+/// (`ESC ] ... BEL|ST`, or to end-of-string if unterminated).
+pub fn strip_ansi(value: str) -> str {
+    let n = value.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = value.byte(i)
+        if b == 0x1bu8 && i + 1u64 < n {
+            let next = value.byte(i + 1u64)
+            if next == 0x5bu8 {
+                // CSI: ESC [ [0-?]* [ -/]* [@-~]
+                let j = i + 2u64
+                while j < n && value.byte(j) >= 0x30u8 && value.byte(j) <= 0x3fu8 {
+                    j += 1u64
+                }
+                while j < n && value.byte(j) >= 0x20u8 && value.byte(j) <= 0x2fu8 {
+                    j += 1u64
+                }
+                if j < n && value.byte(j) >= 0x40u8 && value.byte(j) <= 0x7eu8 {
+                    i = j + 1u64
+                    continue
+                }
+            } else if next == 0x5du8 {
+                // OSC: ESC ] [^\x07\x1b]* (\x07 | ESC \)?
+                let j = i + 2u64
+                while j < n && value.byte(j) != 0x07u8 && value.byte(j) != 0x1bu8 {
+                    j += 1u64
+                }
+                if j < n && value.byte(j) == 0x07u8 {
+                    i = j + 1u64
+                    continue
+                }
+                if j + 1u64 < n && value.byte(j) == 0x1bu8 && value.byte(j + 1u64) == 0x5cu8 {
+                    i = j + 2u64
+                    continue
+                }
+                // Unterminated OSC (or bare ESC inside OSC) strips through the scanned body
+                i = j
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// OSC 2 "set title" sequence. Control characters (0x00..=0x1f, 0x7f) are stripped.
+pub fn osc_title(title: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(title.len() + 6u64)
+    out.push_str("\x1b]2;")
+    for i in 0u64..title.len() {
+        let b = title.byte(i)
+        if b >= 0x20u8 && b != 0x7fu8 {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x07u8)
+    out.to_str() ?? ""
+}
+
+pub fn char_width(cp: u32) -> u64 {
+    if cp < 0x20u32 || cp == 0x7fu32 { return 0u64 }
+    // Zero-width: joiners, variation selectors, combining marks.
+    if cp == 0xfe0fu32
+        || (cp >= 0x200du32 && cp <= 0x200fu32)
+        || (cp >= 0xfe00u32 && cp <= 0xfe0eu32)
+        || (cp >= 0x0300u32 && cp <= 0x036fu32)
+        || (cp >= 0x1ab0u32 && cp <= 0x1affu32)
+        || (cp >= 0x1dc0u32 && cp <= 0x1dffu32)
+        || (cp >= 0x20d0u32 && cp <= 0x20ffu32)
+        || (cp >= 0x3099u32 && cp <= 0x309au32)
+        || (cp >= 0xfe20u32 && cp <= 0xfe2fu32)
+        || (cp >= 0xe0100u32 && cp <= 0xe01efu32)
+    {
+        return 0u64
+    }
+    // Wide: CJK, emoji, fullwidth forms.
+    if (cp >= 0x1100u32 && cp <= 0x115fu32)
+        || (cp >= 0x2e80u32 && cp <= 0xa4cfu32 && cp != 0x303fu32)
+        || (cp >= 0xac00u32 && cp <= 0xd7a3u32)
+        || (cp >= 0xf900u32 && cp <= 0xfaffu32)
+        || (cp >= 0xfe10u32 && cp <= 0xfe6fu32)
+        || (cp >= 0xff01u32 && cp <= 0xff60u32)
+        || (cp >= 0xffe0u32 && cp <= 0xffe6u32)
+        || (cp >= 0x1f000u32 && cp <= 0x1fbffu32)
+        || (cp >= 0x20000u32 && cp <= 0x3ffffu32)
+    {
+        return 2u64
+    }
+    1u64
+}
+
+pub fn visible_length(value: str) -> u64 {
+    let stripped = strip_ansi(value)
+    let width: u64 = 0u64
+    for ch in stripped.chars() {
+        width += char_width(ch)
+    }
+    width
+}
+
+/// Pad a string with trailing spaces up to `width` visible terminal columns.
+pub fn pad_ansi(value: str, width: u64) -> str {
+    let vis = visible_length(value)
+    if vis >= width { return value.clone() }
+    let pad = width - vis
+    let out = std.bytes.Bytes.with_capacity(value.len() + pad)
+    out.push_str(value)
+    for _ in 0u64..pad {
+        out.push_byte(0x20u8)
+    }
+    out.to_str() ?? value.clone()
+}
+
+/// Truncate plain text to `max_width` visible terminal columns, appending `…`
+/// (1 cell) when cut.
+pub fn truncate_width(value: str, max_width: u64) -> str {
+    if visible_length(value) <= max_width { return value.clone() }
+    if max_width <= 1u64 { return "" }
+    let cut = truncate_ansi(value, max_width - 1u64)
+    let out = std.bytes.Bytes.with_capacity(cut.len() + 3u64)
+    out.push_str(cut)
+    out.push_str("…")
+    out.to_str() ?? ""
+}
+
+/// Truncate a string to `max_width` visible terminal columns, preserving ANSI
+/// escape sequences.
+pub fn truncate_ansi(value: str, max_width: u64) -> str {
+    if max_width == 0u64 { return "" }
+    let n = value.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let visible: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = value.byte(i)
+        if b == 0x1bu8 && i + 1u64 < n && value.byte(i + 1u64) == 0x5bu8 {
+            out.push_byte(b)
+            out.push_byte(0x5bu8)
+            i += 2u64
+            while i < n {
+                let next = value.byte(i)
+                out.push_byte(next)
+                i += 1u64
+                if next >= 0x40u8 && next <= 0x7eu8 {
+                    break
+                }
+            }
+            continue
+        }
+        if b == 0x1bu8 && i + 1u64 < n && value.byte(i + 1u64) == 0x5du8 {
+            out.push_byte(b)
+            out.push_byte(0x5du8)
+            i += 2u64
+            while i < n {
+                let next = value.byte(i)
+                out.push_byte(next)
+                i += 1u64
+                if next == 0x07u8 { break }
+                if next == 0x1bu8 && i < n && value.byte(i) == 0x5cu8 {
+                    out.push_byte(0x5cu8)
+                    i += 1u64
+                    break
+                }
+            }
+            continue
+        }
+
+        let dec = std.text.decode_char(value, i)
+        let w = char_width(dec.c)
+        if visible + w > max_width {
+            break
+        }
+        out.push_str_range(value, i, dec.len)
+        i += dec.len
+        visible += w
+    }
+    out.to_str() ?? ""
+}

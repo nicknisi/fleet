@@ -1,0 +1,38 @@
+┃
+  ┃  Ask the fixture questions.
+  ┃
+
+     → Asked 2 questions
+
+     ▣  Build · Fixture
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ┃
+  ┃   Colour   Note   Confirm
+  ┃
+  ┃  Which fixture colour should Fleet select?
+  ┃
+  ┃  1. Red
+  ┃     Use red
+  ┃  2. Blue
+  ┃     Use blue
+  ┃  3. Type your own answer
+  ┃
+  ┃  ⇆ tab  ↑↓ select  enter confirm  esc dismiss
+  ┃

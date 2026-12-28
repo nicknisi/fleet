@@ -1,0 +1,137 @@
+namespace fleet.cli
+
+pub const DEFAULT_CAPTURE_LINES: u64 = 50u64
+priv const CAPTURE_USAGE: str = "Usage: fleet capture --pane <id> [--lines <n>] [--plain] [--json]\n"
+
+@derive(Eq, Show)
+pub struct CaptureArgs {
+    pub pane_selector: Option<str>,
+    pub lines: Option<i64>,
+    pub lines_raw: Option<str>,
+    pub json: bool,
+    pub plain: bool,
+}
+
+pub fn parse_capture_args(args: [str]) -> CaptureArgs {
+    let pane_selector: Option<str> = .None
+    let lines_raw: Option<str> = .None
+    let json = false
+    let plain = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--pane" && i + 1u64 < args.len() {
+            pane_selector = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a == "--lines" && i + 1u64 < args.len() {
+            lines_raw = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a == "--json" { json = true }
+        if a == "--plain" { plain = true }
+        i += 1u64
+    }
+    let lines: Option<i64> = match lines_raw {
+        .Some(raw) => try { Option.Some(std.num.parse_i64(raw.trim())?) } catch { _ => .None },
+        .None => .None,
+    }
+    CaptureArgs { pane_selector, lines, lines_raw, json, plain }
+}
+
+priv fn capture_fail_json(outcome: Outcome, now_ms: i64, selector: Option<str>, msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", SCHEMA_VERSION)
+    w.field_str("outcome", outcome.wire_name())
+    w.field_i64("queriedAt", now_ms)
+    match selector {
+        .Some(s) => w.field_str("selector", s),
+        .None => w.field_null("selector"),
+    }
+    w.field_str("error", msg.trim())
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+pub fn run_capture_with(
+    args: CaptureArgs,
+    panes: [fleet.state.Selectable],
+    tmux_ok: bool,
+    now_ms: i64,
+    capture: (str, u64) -> Vec<str>,
+) -> (str, str, u8) {
+    if !tmux_ok {
+        let msg = "tmux unavailable\n"
+        if args.json {
+            return (capture_fail_json(.TmuxUnavailable, now_ms, args.pane_selector, msg), "", EXIT_TMUX_UNAVAILABLE)
+        }
+        return ("", msg, EXIT_TMUX_UNAVAILABLE)
+    }
+    let .Some(sel) = args.pane_selector else {
+        if args.json {
+            return (capture_fail_json(.Unknown, now_ms, .None, CAPTURE_USAGE), "", EXIT_USAGE)
+        }
+        return ("", CAPTURE_USAGE, EXIT_USAGE)
+    }
+    let line_count: u64 = if args.lines_raw is .Some(raw) {
+        match args.lines {
+            .Some(n) if n > 0i64 => n.to_u64(),
+            _ => {
+                let msg = "Invalid --lines '$raw': expected a positive number\n"
+                if args.json {
+                    return (capture_fail_json(.Unknown, now_ms, .Some(sel.clone()), msg), "", EXIT_USAGE)
+                }
+                return ("", msg, EXIT_USAGE)
+            }
+        }
+    } else {
+        DEFAULT_CAPTURE_LINES
+    }
+
+    let resolved = fleet.state.resolve_selector_indices(sel, panes)
+    if resolved.indices.is_empty() {
+        let desc = fleet.state.describe_selector(resolved.raw, resolved.kind)
+        let msg = "No pane matched $desc\n"
+        if args.json {
+            return (capture_fail_json(.NoMatch, now_ms, .Some(sel.clone()), msg), "", EXIT_NO_MATCH)
+        }
+        return ("", msg, EXIT_NO_MATCH)
+    }
+    if resolved.indices.len() > 1u64 {
+        let ids: Vec<str> = []
+        for idx in resolved.indices {
+            ids.push(panes[idx].pane_id.clone())
+        }
+        let joined = std.text.join(ids, ", ")
+        let desc = fleet.state.describe_selector(resolved.raw, resolved.kind)
+        let msg = "Ambiguous $desc matched ${resolved.indices.len()} panes: $joined\n"
+        if args.json {
+            return (capture_fail_json(.Ambiguous, now_ms, .Some(sel.clone()), msg), "", EXIT_AMBIGUOUS)
+        }
+        return ("", msg, EXIT_AMBIGUOUS)
+    }
+
+    let pane = panes[resolved.indices[0u64]]
+    let captured = capture(pane.pane_id, line_count)
+    if args.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("schema", SCHEMA_VERSION)
+        w.field_str("outcome", "ok")
+        w.field_i64("queriedAt", now_ms)
+        w.field_str("selector", sel)
+        w.field_str("pane", pane.pane_id)
+        w.field_str("session", pane.session)
+        w.key("lines")
+        w.begin_array()
+        for line in captured { w.str(line) }
+        w.end_array()
+        w.end_object()
+        return ("${w.finish()}\n", "", EXIT_OK)
+    }
+    let body = if captured.is_empty() { "" } else { "${std.text.join(captured, "\n")}\n" }
+    (body, "", EXIT_OK)
+}

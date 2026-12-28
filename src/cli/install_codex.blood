@@ -1,0 +1,430 @@
+namespace fleet.cli
+
+priv const CODEX_HOOK_TIMEOUT_MS: u64 = 5000u64
+priv const FLEET_HOOK_MARKER: str = "codex-hook.sh"
+priv const CODEX_STATUS_DIR_CONFIG: str = "~/.cache/codex-status"
+
+pub fn agents_json_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config_dir = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    std.path.join(std.path.join(config_dir, "fleet"), "agents.json")
+}
+
+pub fn with_tilde(p: str) -> str needs { std.sys.Env } {
+    fleet.state.shorten_path(p)
+}
+
+priv fn is_fleet_codex_entry(entry: view std.json.Value) -> bool {
+    if !entry.is_object() { return false }
+    let .Some(hooks) = entry.get_view("hooks") else { return false }
+    if !hooks.is_array() { return false }
+    for i in 0u64..hooks.len() {
+        if hooks.at_view(i) is .Some(h) && h.is_object() {
+            if fleet.json.get_str(h, "command") is .Some(cmd) && cmd.contains(FLEET_HOOK_MARKER) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn make_codex_entry_val(script: str, event: str) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("hooks")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "command")
+    w.field_str("command", "bash $script $event")
+    w.field_u64("timeout", CODEX_HOOK_TIMEOUT_MS)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    fleet.json.parse(w.finish()) ?? std.json.Value.Null
+}
+
+priv fn pretty_json_str(compact: str) -> str {
+    let pretty = try { std.json.format_pretty(compact)? } catch { _ => compact.clone() }
+    "$pretty\n"
+}
+
+@derive(Eq, Show)
+pub struct HooksEditError {
+    pub message: str,
+}
+
+pub fn add_codex_hooks(path: str, script: str) needs { std.sys.Fs } fails { HooksEditError } {
+    let doc: std.json.Value = if exists_follow(path) {
+        let raw = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => fail HooksEditError { message: "failed to read $path" },
+            std.Malformed { .. } => fail HooksEditError { message: "invalid utf-8 in $path" },
+        }
+        let .Some(p) = fleet.json.parse(raw) else {
+            fail HooksEditError { message: "malformed json in $path" }
+        }
+        p
+    } else {
+        fleet.json.parse("{\"hooks\":{}}") ?? std.json.Value.Null
+    }
+    if !doc.is_object() { fail HooksEditError { message: "root is not an object" } }
+
+    let hooks_obj: std.json.Value = match doc.get_view("hooks") {
+        .Some(h) if h.is_object() => fleet.json.parse(h.encode()) ?? std.json.Value.Null,
+        _ => fleet.json.parse("{}") ?? std.json.Value.Null,
+    }
+
+    let events: [str; 2] = ["PreToolUse", "Stop"]
+    for ev in events {
+        let arr_raw = std.json.Writer.new()
+        arr_raw.begin_array()
+        let has_fleet = false
+        if hooks_obj.get_view(ev) is .Some(arr) && arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at_view(i) is .Some(el) {
+                    if is_fleet_codex_entry(el) { has_fleet = true }
+                    let _ = try { arr_raw.raw(el.encode())? } catch { _ => () }
+                }
+            }
+        }
+        if !has_fleet {
+            let _ = try { arr_raw.raw(make_codex_entry_val(script, ev).encode())? } catch { _ => () }
+        }
+        arr_raw.end_array()
+        if fleet.json.parse(arr_raw.finish()) is .Some(arr_val) {
+            if fleet.json.update_object(hooks_obj, [(ev.clone(), arr_val)]) is .Some(updated_hooks) {
+                hooks_obj = updated_hooks
+            }
+        }
+    }
+
+    let .Some(final_doc) = fleet.json.update_object(doc, [("hooks", hooks_obj)]) else {
+        fail HooksEditError { message: "failed updating hooks" }
+    }
+    let _ = try { std.sys.write_text(path, pretty_json_str(final_doc.encode()))? } catch {
+        _ => fail HooksEditError { message: "failed writing $path" }
+    }
+}
+
+pub fn remove_codex_hooks(path: str) needs { std.sys.Fs } fails { HooksEditError } {
+    if !exists_follow(path) { return }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail HooksEditError { message: "failed to read $path" },
+        std.Malformed { .. } => fail HooksEditError { message: "invalid utf-8 in $path" },
+    }
+    let .Some(doc) = fleet.json.parse(raw) else {
+        fail HooksEditError { message: "malformed json in $path" }
+    }
+    let .Some(hooks_view) = doc.get_view("hooks") else { return }
+    if !hooks_view.is_object() { return }
+    let .Some(hooks_val) = fleet.json.parse(hooks_view.encode()) else { return }
+    let .Object { keys, values } = hooks_val else { return }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let v = values[i]
+        if (k == "PreToolUse" || k == "Stop") && v.is_array() {
+            let kept: Vec<str> = []
+            for j in 0u64..v.len() {
+                if v.at_view(j) is .Some(el) {
+                    if !is_fleet_codex_entry(el) {
+                        kept.push(el.encode())
+                    }
+                }
+            }
+            if !kept.is_empty() {
+                w.key(k)
+                w.begin_array()
+                for item in kept {
+                    let _ = try { w.raw(item)? } catch { _ => () }
+                }
+                w.end_array()
+            }
+        } else {
+            w.key(k)
+            let _ = try { w.raw(v.encode())? } catch { _ => w.null() }
+        }
+    }
+    w.end_object()
+
+    if fleet.json.parse(w.finish()) is .Some(new_hooks) {
+        if fleet.json.update_object(doc, [("hooks", new_hooks)]) is .Some(final_doc) {
+            let _ = try { std.sys.write_text(path, pretty_json_str(final_doc.encode()))? } catch {
+                _ => fail HooksEditError { message: "failed writing $path" }
+            }
+        }
+    }
+}
+
+priv fn has_any_hook_entries(path: str) -> bool needs { std.sys.Fs } {
+    if !exists_follow(path) { return false }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return true }
+    let .Some(doc) = fleet.json.parse(raw) else { return true }
+    let .Some(hv) = doc.get_view("hooks") else { return false }
+    let .Some(hval) = fleet.json.parse(hv.encode()) else { return false }
+    let .Object { values, .. } = hval else { return false }
+    for i in 0u64..values.len() {
+        if values[i].is_array() && values[i].len() > 0u64 { return true }
+    }
+    false
+}
+
+priv fn is_hooks_assignment(line: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with("hooks") { return false }
+    let rest = t[5u64..t.len()].trim()
+    rest.starts_with("=")
+}
+
+priv fn is_hooks_true_line(line: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with("hooks") { return false }
+    let rest = t[5u64..t.len()].trim()
+    if !rest.starts_with("=") { return false }
+    rest[1u64..rest.len()].trim() == "true"
+}
+
+pub fn ensure_codex_features(path: str) needs { std.sys.Fs } {
+    let text = if exists_follow(path) {
+        try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    } else {
+        ""
+    }
+    let lines = text.split("\n")
+    let feat_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if lines[i].trim() == "[features]" {
+            feat_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = feat_idx else {
+        let sep = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+        let _ = try { std.sys.write_text(path, "$text$sep\n[features]\nhooks = true\n")? } catch { _ => () }
+        return
+    }
+    let i = fi + 1u64
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("[") { break }
+        if is_hooks_assignment(lines[i]) {
+            if is_hooks_true_line(lines[i]) { return }
+            let _ = try { let _ = std.Vec.replace(mut lines, i, "hooks = true")?; () } catch { _ => () }
+            let _ = try { std.sys.write_text(path, std.text.join(lines, "\n"))? } catch { _ => () }
+            return
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = []
+    for idx in 0u64..lines.len() {
+        out.push(lines[idx].clone())
+        if idx == fi { out.push("hooks = true") }
+    }
+    let _ = try { std.sys.write_text(path, std.text.join(out, "\n"))? } catch { _ => () }
+}
+
+pub fn remove_codex_features(config_path: str, hooks_json_path: str) needs { std.sys.Fs } {
+    if !exists_follow(config_path) { return }
+    if has_any_hook_entries(hooks_json_path) { return }
+    let text = try { std.sys.Fs.read_text(config_path)? } catch { _ => return }
+    let lines = text.split("\n")
+    let feat_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if lines[i].trim() == "[features]" {
+            feat_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = feat_idx else { return }
+    let remove_at: Option<u64> = .None
+    let i = fi + 1u64
+    while i < lines.len() {
+        if lines[i].trim().starts_with("[") { break }
+        if is_hooks_true_line(lines[i]) {
+            remove_at = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(rm) = remove_at else { return }
+    let out: Vec<str> = []
+    for idx in 0u64..lines.len() {
+        if idx != rm { out.push(lines[idx].clone()) }
+    }
+    let _ = try { std.sys.write_text(config_path, std.text.join(out, "\n"))? } catch { _ => () }
+}
+
+priv fn write_agents_json(path: str, agents: [fleet.agents.AgentDir]) needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("agents")
+    w.begin_array()
+    for a in agents {
+        w.begin_object()
+        w.field_str("name", a.name)
+        w.field_str("statusDir", a.status_dir)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let _ = try { std.sys.write_text(path, pretty_json_str(w.finish()))? } catch { _ => () }
+}
+
+pub fn upsert_agent_entry(path: str, entry: fleet.agents.AgentDir, seed: [fleet.agents.AgentDir]) needs { std.sys.Fs } {
+    let agents: Vec<fleet.agents.AgentDir> = []
+    for s in seed { agents.push(s.clone()) }
+    if exists_follow(path) {
+        if (try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }) is .Some(raw) {
+            if fleet.json.parse(raw) is .Some(doc) {
+                if doc.get_view("agents") is .Some(arr) && arr.is_array() {
+                    let parsed: Vec<fleet.agents.AgentDir> = []
+                    for i in 0u64..arr.len() {
+                        if arr.at_view(i) is .Some(el) && el.is_object() {
+                            if fleet.json.get_str(el, "name") is .Some(n)
+                                && fleet.json.get_str(el, "statusDir") is .Some(sd)
+                            {
+                                parsed.push(fleet.agents.AgentDir { name: n, status_dir: sd })
+                            }
+                        }
+                    }
+                    agents = move parsed
+                }
+            }
+        }
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..agents.len() {
+        if agents[i].name == entry.name {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some(idx) => {
+            let _ = try { let _ = std.Vec.replace(mut agents, idx, entry.clone())?; () } catch { _ => () }
+        }
+        .None => agents.push(entry.clone()),
+    }
+    write_agents_json(path, agents.view_of())
+}
+
+pub fn remove_agent_entry(path: str, name: str) needs { std.sys.Fs } {
+    if !exists_follow(path) { return }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return }
+    let .Some(doc) = fleet.json.parse(raw) else { return }
+    let .Some(arr) = doc.get_view("agents") else { return }
+    if !arr.is_array() { return }
+    let kept: Vec<fleet.agents.AgentDir> = []
+    let orig_len: u64 = 0u64
+    for i in 0u64..arr.len() {
+        if arr.at_view(i) is .Some(el) && el.is_object() {
+            if fleet.json.get_str(el, "name") is .Some(n)
+                && fleet.json.get_str(el, "statusDir") is .Some(sd)
+            {
+                orig_len += 1u64
+                if n != name {
+                    kept.push(fleet.agents.AgentDir { name: n, status_dir: sd })
+                }
+            }
+        }
+    }
+    if kept.len() == orig_len { return }
+    write_agents_json(path, kept.view_of())
+}
+
+pub fn seeded_agent_dirs() -> Vec<fleet.agents.AgentDir> needs { std.sys.Env, std.sys.Fs } {
+    let loaded = fleet.agents.load_agent_dirs()
+    let has_claude = false
+    for a in loaded {
+        if a.name == "claude" { has_claude = true }
+    }
+    if has_claude { return loaded }
+    let out: Vec<fleet.agents.AgentDir> = [
+        fleet.agents.AgentDir { name: "claude", status_dir: "~/.cache/claude-status" },
+    ]
+    for a in loaded { out.push(a.clone()) }
+    out
+}
+
+pub fn run_install_codex() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(fleet_dir) = fleet_plugin_dir() else {
+        let msg = "fleet install codex failed: could not find a plugin directory containing hooks/hooks.json.\nWithout the Codex hook script there is nothing to point ~/.codex/hooks.json at.\nIf fleet was installed via Homebrew, the package may be missing the hooks/ directory — try upgrading.\n"
+        let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+        return 1u8
+    }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let seed = seeded_agent_dirs()
+    let stable_link = std.path.join(std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "fleet"), "plugin")
+    let codex_status = fleet.agents.codex_status_dir(home)
+    let codex_dir = std.path.join(home, ".codex")
+    let codex_hooks_json = std.path.join(codex_dir, "hooks.json")
+    let codex_config_toml = std.path.join(codex_dir, "config.toml")
+    let codex_hook_script = std.path.join(std.path.join(std.path.join(stable_link, "hooks"), "codex"), "codex-hook.sh")
+
+    if (try { Option.Some(std.path.parent(stable_link)?) } catch { _ => .None }) is .Some(p) {
+        let _ = try { std.sys.Fs.make_dir_all(p)? } catch { _ => () }
+    }
+    link_plugin_dir(fleet_dir, stable_link)
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Linked ${with_tilde(stable_link)} -> $fleet_dir\n").view_of())? } catch { _ => () }
+
+    let _ = try { std.sys.Fs.make_dir_all(codex_status)? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Created ${with_tilde(codex_status)}\n").view_of())? } catch { _ => () }
+
+    let _ = try { std.sys.Fs.make_dir_all(codex_dir)? } catch { _ => () }
+    let edit_ok = try {
+        add_codex_hooks(codex_hooks_json, codex_hook_script)?
+        true
+    } catch {
+        HooksEditError { .. } => false
+    }
+    if !edit_ok {
+        let msg = "fleet install codex failed: refusing to edit malformed ${with_tilde(codex_hooks_json)}.\nFix or remove the file, then re-run — your Codex config was not modified.\n"
+        let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+        return 1u8
+    }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Added fleet PreToolUse/Stop hooks to ${with_tilde(codex_hooks_json)}\n").view_of())? } catch { _ => () }
+
+    ensure_codex_features(codex_config_toml)
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Enabled [features] hooks in ${with_tilde(codex_config_toml)}\n").view_of())? } catch { _ => () }
+
+    let agents_path = agents_json_path()
+    if (try { Option.Some(std.path.parent(agents_path)?) } catch { _ => .None }) is .Some(ap) {
+        let _ = try { std.sys.Fs.make_dir_all(ap)? } catch { _ => () }
+    }
+    upsert_agent_entry(
+        agents_path,
+        fleet.agents.AgentDir { name: "codex", status_dir: CODEX_STATUS_DIR_CONFIG },
+        seed.view_of(),
+    )
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Registered codex in ${with_tilde(agents_path)}\n").view_of())? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out(b"\nfleet is now wired into Codex. Start codex in a tmux pane to see it on the dashboard.\n")? } catch { _ => () }
+    0u8
+}
+
+pub fn run_uninstall_codex() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let codex_dir = std.path.join(home, ".codex")
+    let codex_hooks_json = std.path.join(codex_dir, "hooks.json")
+    let codex_config_toml = std.path.join(codex_dir, "config.toml")
+
+    let ok = try {
+        remove_codex_hooks(codex_hooks_json)?
+        true
+    } catch {
+        HooksEditError { .. } => false
+    }
+    if !ok {
+        let msg = "fleet uninstall codex failed: refusing to edit malformed ${with_tilde(codex_hooks_json)}.\nFix or remove the file, then re-run — your Codex config was not modified.\n"
+        let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+        return 1u8
+    }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Removed fleet's Codex hooks from ${with_tilde(codex_hooks_json)}\n").view_of())? } catch { _ => () }
+
+    remove_codex_features(codex_config_toml, codex_hooks_json)
+    let agents_path = agents_json_path()
+    remove_agent_entry(agents_path, "codex")
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Unregistered codex from ${with_tilde(agents_path)}\n").view_of())? } catch { _ => () }
+    0u8
+}

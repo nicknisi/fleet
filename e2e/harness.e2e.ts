@@ -1,17 +1,13 @@
 // Real-tmux end-to-end harness (test:e2e). Boots a PRIVATE tmux server on its
 // own socket (never touching the developer's session), points the compiled
 // `dist/fleet` binary at it via $TMUX, and drives representative flows end to
-// end: hook/event/scrape fusion, control-mode vs fork transport, pane presence
-// reconciliation (Present|Absent|Unknown), acknowledgement, wait, send, approve,
-// and the failure outcomes for each.
+// end: hook/event/scrape fusion, pane presence reconciliation
+// (Present|Absent|Unknown), acknowledgement, wait, send, prompt submission,
+// observability JSON, capture, watch, and git metadata.
 //
-// Isolation: TMUX_TMPDIR + an explicit -S socket keep the server private;
-// XDG_CONFIG_HOME points loadAgentDirs() at a temp agents.json whose statusDir
-// is a temp dir, so no real ~/.cache or ~/.config is read or written.
-//
-// The in-process control-mode cases import the refresh modules directly and let
-// them read the same private server through process.env.TMUX — the only way to
-// exercise the TUI's control transport (the CLI always uses the fork path).
+// In-process control-mode transport, interaction-time validation, raw
+// passthrough, permit-key resolution, and hook-correction tests run natively
+// against real tmux in `src/tmux_e2e_tests.blood` (`blood test`).
 //
 // Run: `bun run build && bun test ./e2e/harness.e2e.ts`
 
@@ -25,24 +21,15 @@ import {
   existsSync,
   rmSync,
   realpathSync,
+  copyFileSync,
+  symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { loadAgentDirs, type AgentDir } from '../src/agents/config.ts';
-import type { JsonObject } from '../src/json.ts';
-import { fullRefreshStates, fullRefreshStatesTui, refreshActionState } from '../src/state/refresh.ts';
-import { TmuxControlClient } from '../src/tmux/control.ts';
-import { resolvePermitKeys } from '../src/state/permit-keys.ts';
-import { sendKeys, sendKeyNames, sendRawKey } from '../src/tmux/send.ts';
-import { AgentStatus } from '../src/state/types.ts';
-import {
-  __resetSnapshotCacheForTests,
-  snapshotCacheFilePath,
-  writeAgentSnapshot,
-} from '../src/state/snapshot-cache.ts';
+type JsonObject = Record<string, unknown>;
 
-const BIN = join(import.meta.dir, '..', 'dist', 'fleet');
+const BIN = process.env.FLEET_TEST_BIN ?? join(import.meta.dir, '..', 'dist', 'fleet');
 const hasTmux = Bun.spawnSync({ cmd: ['tmux', '-V'], stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
 const hasBin = existsSync(BIN);
 // The whole suite depends on real tmux + the compiled binary. Skipping loudly
@@ -59,7 +46,6 @@ let sock = '';
 let statusDir = '';
 let configDir = '';
 let tmuxEnv = '';
-let dirs: AgentDir[] = [];
 const savedEnv: Record<string, string | undefined> = {};
 
 interface ProcResult {
@@ -224,7 +210,6 @@ beforeAll(() => {
   process.env.TMUX = tmuxEnv;
   process.env.TMUX_TMPDIR = root;
   process.env.XDG_CONFIG_HOME = configDir;
-  dirs = loadAgentDirs();
 });
 
 afterEach(() => {
@@ -275,101 +260,6 @@ suite('fusion (compiled binary, fork transport)', () => {
     expect(await waitForScreen(pane, '[y/n]')).toBe(true);
     expect(statusOf(name)).toBe('PERMIT');
     tm(['kill-session', '-t', name]);
-  });
-});
-
-suite('control-mode transport and fork fallback (in-process)', () => {
-  test('control client reads the same fused state as the fork path', async () => {
-    const { name, pane } = newSession();
-    writeStatus(pane, name, { state: 'permit' });
-
-    const client = new TmuxControlClient();
-    await client.connect();
-    let controlRuns = 0;
-    const controlRun = client.run.bind(client);
-    client.run = (command: string) => {
-      controlRuns++;
-      return controlRun(command);
-    };
-    const latch = { dead: false };
-    try {
-      const states = await fullRefreshStatesTui(dirs, client, latch);
-      const mine = states.find((s) => s.paneId === pane);
-      expect(controlRuns).toBeGreaterThan(0); // list/capture used the control transport
-      expect(latch.dead).toBe(false); // control read succeeded — no fallback
-      expect(mine?.status).toBe(AgentStatus.PERMIT);
-    } finally {
-      await client.close();
-    }
-    tm(['kill-session', '-t', name]);
-  });
-
-  test('a dead control client flips the latch and falls back to the fork path', async () => {
-    const { name, pane } = newSession();
-    writeStatus(pane, name, { state: 'working' });
-
-    const client = new TmuxControlClient();
-    await client.connect();
-    await client.close(); // now every control read throws
-    const latch = { dead: false };
-
-    const states = await fullRefreshStatesTui(dirs, client, latch);
-    expect(latch.dead).toBe(true); // control error latched dead
-    const mine = states.find((s) => s.paneId === pane);
-    expect(mine?.status).toBe(AgentStatus.BUSY); // fork fallback still produced state
-    tm(['kill-session', '-t', name]);
-  });
-});
-
-suite('interaction-time validation', () => {
-  test('an old Stop cannot authorize sending over a newer working hook', () => {
-    const { name, pane } = newSession();
-    writeStatus(pane, name, { state: 'idle' });
-    const target = fullRefreshStates(dirs).find((s) => s.paneId === pane)!;
-    writeStatus(pane, name, { state: 'working', ts: nowSec() + 1 });
-    writeFileSync(eventsPath(pane), JSON.stringify({ event: 'Stop', ts: nowSec() - 10 }) + '\n');
-    expect(refreshActionState(target, dirs).status).toBe(AgentStatus.BUSY);
-  });
-  test('fresh screen permission evidence blocks a previously idle target', async () => {
-    const { name, pane } = newSession();
-    writeStatus(pane, name, { state: 'idle' });
-    const target = fullRefreshStates(dirs).find((s) => s.paneId === pane)!;
-    paintLiteral(pane, 'Do you want to proceed? [y/n]');
-    expect(await waitForScreen(pane, '[y/n]')).toBe(true);
-    expect(refreshActionState(target, dirs).status).toBe(AgentStatus.PERMIT);
-  });
-  test('a respawned pane rejects the action and raw input before the next observer tick', async () => {
-    const { name, pane } = newSession();
-    writeStatus(pane, name, { state: 'idle' });
-    const target = fullRefreshStates(dirs).find((s) => s.paneId === pane)!;
-    tm(['respawn-pane', '-k', '-t', pane]);
-    expect(() => refreshActionState(target, dirs)).toThrow('disappeared or changed');
-    sendRawKey(pane, Buffer.from('private-old-input'), target.panePid);
-    const currentPid = Number(tmOut(['display-message', '-p', '-t', pane, '#{pane_pid}']));
-    sendRawKey(pane, Buffer.from('current-input'), currentPid);
-    expect(await waitForScreen(pane, 'current-input')).toBe(true);
-    expect(tmOut(['capture-pane', '-p', '-t', pane])).not.toContain('private-old-input');
-  });
-  test('concurrent preview and scan captures never share another pane’s buffer', async () => {
-    const a = newSession();
-    const b = newSession();
-    paintLiteral(a.pane, 'ALPHA-CONTROL');
-    paintLiteral(b.pane, 'BETA-CONTROL');
-    expect(await waitForScreen(a.pane, 'ALPHA-CONTROL')).toBe(true);
-    expect(await waitForScreen(b.pane, 'BETA-CONTROL')).toBe(true);
-    const client = new TmuxControlClient();
-    await client.connect();
-    try {
-      const captures = await Promise.all(
-        Array.from({ length: 8 }, (_, i) => client.capturePane(i % 2 ? b.pane : a.pane, i % 2 === 0)),
-      );
-      for (let i = 0; i < captures.length; i++) {
-        expect(captures[i]).toContain(i % 2 ? 'BETA-CONTROL' : 'ALPHA-CONTROL');
-        expect(captures[i]).not.toContain(i % 2 ? 'ALPHA-CONTROL' : 'BETA-CONTROL');
-      }
-    } finally {
-      await client.close();
-    }
   });
 });
 
@@ -500,6 +390,87 @@ suite('send', () => {
     expect(r.code).toBe(1);
     expect(r.stderr).toContain('No agents found');
   });
+
+  test('Antigravity CLI discovery refuses --force on modal screen, accepts idle composer, and supports long-card shortcuts + narrow LIVE preview', async () => {
+    const { name, pane } = newSession();
+    const monitor = `${name}-monitor`;
+    const agyDir = join(root, `${name}-agy`);
+    const agy = join(agyDir, 'agy');
+    const agent = join(root, `${name}-approval.py`);
+    const output = join(root, `${name}-approval-keys`);
+    const python = Bun.spawnSync([
+      'python3',
+      '-c',
+      'import os, sys; print(os.path.realpath(sys.executable)); print(sys.prefix)',
+    ]);
+    expect(python.exitCode).toBe(0);
+    const [pythonExe, pythonHome] = python.stdout.toString().trim().split('\n');
+    mkdirSync(agyDir);
+    if (process.platform === 'darwin') copyFileSync(pythonExe!, agy);
+    else symlinkSync(pythonExe!, agy);
+    writeFileSync(output, '');
+    writeFileSync(
+      agent,
+      `import os, signal, sys, tty
+tty.setraw(sys.stdin.fileno())
+for label in ['first-approval', 'second-approval']:
+    rows = ['Requesting permission for:'] + ['    ' + label + ' line ' + str(i) for i in range(16)]
+    rows += ['Run this command?', '  1. Yes, run command'] + [''] * 8
+    rows += ['  4. No, cancel'] + [''] * 8
+    rows += ['  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command', 'esc to cancel']
+    os.write(1, ('\\x1b[2J\\x1b[H' + '\\r\\n'.join(rows)).encode())
+    with open(sys.argv[1], 'ab') as result: result.write(os.read(0, 1))
+os.write(1, ('\\x1b[2J\\x1b[H─────\\r\\n>\\r\\n─────\\r\\n● [14:49:57] fixture task running\\r\\n─────\\r\\n? for shortcuts   accept-edits · Gemini · low · 1 task(s) · /tasks').encode())
+signal.pause()
+`,
+    );
+    try {
+      const respawnArgs =
+        process.platform === 'darwin'
+          ? ['respawn-pane', '-k', '-t', pane, '-e', `PYTHONHOME=${pythonHome!}`, agy, agent, output]
+          : ['respawn-pane', '-k', '-t', pane, agy, agent, output];
+      expect(tm(respawnArgs).code).toBe(0);
+      expect(await waitForScreen(pane, 'first-approval')).toBe(true);
+      // Refuses --force on a non-idle Antigravity modal screen.
+      const refused = fleet(['send', name, 'unsafe-modal-input', '--force']);
+      expect(refused.code).toBe(1);
+      expect(
+        tm([
+          'new-session',
+          '-d',
+          '-s',
+          monitor,
+          '-x',
+          '120',
+          '-y',
+          '60',
+          '/usr/bin/env',
+          `TMUX=${tmuxEnv}`,
+          `XDG_CONFIG_HOME=${configDir}`,
+          'FLEET_THEME=dark',
+          BIN,
+        ]).code,
+      ).toBe(0);
+      expect(await waitForScreen(monitor, 'first-approval')).toBe(true);
+      expect(tm(['send-keys', '-t', monitor, 'y']).code).toBe(0);
+      await expectInput(output, '1');
+      expect(await waitForScreen(monitor, 'second-approval')).toBe(true);
+      expect(tm(['send-keys', '-t', monitor, 'n']).code).toBe(0);
+      await expectInput(output, '14');
+      expect(await waitForScreen(monitor, '? for shortcuts')).toBe(true);
+      expect(tm(['send-keys', '-t', monitor, 'i']).code).toBe(0);
+      expect(await waitForScreen(monitor, '● LIVE')).toBe(true);
+      expect(tm(['resize-window', '-t', monitor, '-x', '46', '-y', '60']).code).toBe(0);
+      const deadline = Date.now() + 3000;
+      const titleRow = () => tmOut(['capture-pane', '-p', '-t', monitor]).split('\n')[2] ?? '';
+      while (!titleRow().includes('● LIVE') && Date.now() < deadline) await sleep(40);
+      expect(titleRow()).toContain('● LIVE');
+      expect(readFileSync(output, 'utf8')).toBe('14');
+    } finally {
+      tm(['kill-session', '-t', monitor]);
+      tm(['kill-session', '-t', name]);
+    }
+  }, 15000);
 });
 
 suite('prompt submission', () => {
@@ -536,14 +507,15 @@ suite('prompt submission', () => {
   }
 
   test('preserves existing paste buffers across consecutive sends', async () => {
-    const { pane, output } = await inputReceiver('\x1b[?2004h');
+    const { name, pane, output } = await inputReceiver('\x1b[?2004h');
+    writeStatus(pane, name, { state: 'idle' });
     expect(tm(['set-buffer', '-b', 'user-buffer', 'saved café']).code).toBe(0);
     expect(tm(['set-buffer', 'default text']).code).toBe(0);
     const before = tmOut(['list-buffers', '-F', '#{buffer_name}']);
     const defaultBuffer = before.split('\n')[0]!;
     try {
-      sendKeys(pane, 'first');
-      sendKeys(pane, 'second');
+      expect(fleet(['send', name, 'first']).code).toBe(0);
+      expect(fleet(['send', name, 'second']).code).toBe(0);
       await expectInput(output, '\x1b[200~first\x1b[201~\r\x1b[200~second\x1b[201~\r');
       expect(tmOut(['list-buffers', '-F', '#{buffer_name}'])).toBe(before);
       expect(tmOut(['show-buffer'])).toBe('default text');
@@ -554,138 +526,11 @@ suite('prompt submission', () => {
     }
   });
 
-  test('preserves a leftover buffer from a reused process ID', async () => {
-    const { pane } = await inputReceiver('\x1b[?2004h');
-    // A fresh sender starts its old counter at 1, independently of test order.
-    const proc = Bun.spawnSync({
-      cmd: [
-        process.execPath,
-        '-e',
-        `import { sendKeys } from ${JSON.stringify(join(import.meta.dir, '..', 'src/tmux/send.ts'))};
-         const name = 'fleet-send-' + process.pid + '-1';
-         const tm = (args) => Bun.spawnSync({cmd: ['tmux', ...args], stdout: 'pipe', stderr: 'pipe', env: process.env});
-         if (tm(['set-buffer', '-b', name, 'saved text']).exitCode !== 0) throw new Error('set-buffer failed');
-         try {
-           sendKeys(${JSON.stringify(pane)}, 'new prompt');
-           const saved = tm(['show-buffer', '-b', name]);
-           if (saved.exitCode !== 0 || saved.stdout.toString() !== 'saved text') throw new Error('saved buffer changed');
-         } finally {
-           tm(['delete-buffer', '-b', name]);
-         }`,
-      ],
-      stdout: 'pipe',
-      stderr: 'pipe',
-      env: process.env,
-    });
-    expect(proc.exitCode).toBe(0);
-  });
-
   test('preserves newline key semantics without bracketed paste', async () => {
-    const { pane, output } = await inputReceiver('\x1b[?2004l');
-    sendKeys(pane, 'plain café\nsecond line');
-    await expectInput(output, 'plain café\x1b\rsecond line\r');
-  });
-
-  test('an empty prompt sends only Enter and leaves no buffer', async () => {
-    const { pane, output } = await inputReceiver('\x1b[?2004h');
-    const before = tmOut(['list-buffers', '-F', '#{buffer_name}']);
-    sendKeys(pane, '');
-    await expectInput(output, '\r');
-    expect(tmOut(['list-buffers', '-F', '#{buffer_name}'])).toBe(before);
-  });
-
-  test('cleans up a failed paste without touching existing buffers', () => {
-    expect(tm(['set-buffer', '-b', 'preserved-on-failure', 'keep me']).code).toBe(0);
-    const before = tmOut(['list-buffers', '-F', '#{buffer_name}']);
-    try {
-      expect(() => sendKeys('%999999', 'undeliverable')).toThrow("can't find pane: %999999");
-      expect(tmOut(['list-buffers', '-F', '#{buffer_name}'])).toBe(before);
-      expect(tmOut(['show-buffer', '-b', 'preserved-on-failure'])).toBe('keep me');
-    } finally {
-      tm(['delete-buffer', '-b', 'preserved-on-failure']);
-    }
-  });
-});
-
-suite('raw passthrough input', () => {
-  const largeInput = Buffer.concat([
-    Buffer.alloc(1023, 0x61),
-    Buffer.from('é'),
-    ...Array.from({ length: 15 }, (_, i) => Buffer.alloc(1024, 0x62 + i)),
-    Buffer.from(' tail 🐈'),
-  ]);
-  const cases: Array<[string, Buffer[]]> = [
-    ['plain text', [Buffer.from('hello')]],
-    ['Shift-Left', [Buffer.from('\x1b[1;2D')]],
-    ['modified navigation', [Buffer.from('\x1b[1;5D\x1b[1;2C')]],
-    ['Shift-Tab', [Buffer.from('\x1b[Z')]],
-    ['application-mode Home', [Buffer.from('\x1bOH')]],
-    ['coalesced arrows', [Buffer.from('\x1b[A\x1b[B')]],
-    ['Enter followed by text', [Buffer.from('\rhello')]],
-    ['coalesced control keys', [Buffer.from('\t\r\x7f\x01')]],
-    ['Unicode and navigation', [Buffer.from('café 🐈\x1b[D')]],
-    ['bracketed paste', [Buffer.from('\x1b[200~two\nlines\x1b[201~')]],
-    ['extended key encoding', [Buffer.from('\x1b[57350;2u')]],
-    ['UTF-8 split across reads', [Buffer.from([0xc3]), Buffer.from([0xa9])]],
-    ['large input with split UTF-8 and a short tail', [largeInput]],
-    ['large run of control keys', [Buffer.alloc(2049, 0x09)]],
-  ];
-
-  for (const [name, chunks] of cases) {
-    test(`delivers every byte of ${name}`, async () => {
-      const { pane, output } = await inputReceiver();
-      const bytes = Buffer.concat(chunks);
-      for (const chunk of chunks) sendRawKey(pane, chunk);
-      const deadline = Date.now() + 1000;
-      while (readFileSync(output).length < bytes.length && Date.now() < deadline) await sleep(20);
-      expect(readFileSync(output).toString('hex')).toBe(bytes.toString('hex'));
-    });
-  }
-
-  test('preserves application cursor mode for coalesced named arrows', async () => {
-    const { pane, output } = await inputReceiver('\x1b[?1h');
-    expect(tmOut(['display-message', '-p', '-t', pane, '#{keypad_cursor_flag}'])).toBe('1');
-    sendRawKey(pane, Buffer.from('\x1b[A\x1b[B'));
-    const deadline = Date.now() + 1000;
-    while (readFileSync(output).length < 6 && Date.now() < deadline) await sleep(20);
-    expect(readFileSync(output).toString('hex')).toBe('1b4f411b4f42');
-  });
-
-  test('a named arrow navigates copy mode without dismissing it', async () => {
-    const { pane } = await inputReceiver('history line\r\n'.repeat(80));
-    expect(tm(['copy-mode', '-t', pane]).code).toBe(0);
-    const before = Number(tmOut(['display-message', '-p', '-t', pane, '#{copy_cursor_y}']));
-    expect(before).toBeGreaterThan(0);
-    sendRawKey(pane, Buffer.from('\x1b[A'));
-    expect(tmOut(['display-message', '-p', '-t', pane, '#{pane_in_mode}'])).toBe('1');
-    expect(Number(tmOut(['display-message', '-p', '-t', pane, '#{copy_cursor_y}']))).toBe(before - 1);
-  });
-});
-
-suite('approve (permit-key resolution + transport)', () => {
-  test('resolves the agent-aware approve keys and delivers them to the pane', async () => {
-    const { name, pane } = newSession();
-    // A "Do you want to proceed?" dialog with no [y/n] resolves to claude's
-    // menu default approve key ('1'), not a literal 'y'.
-    paintLiteral(pane, 'Do you want to proceed?');
-    expect(await waitForScreen(pane, 'proceed?')).toBe(true);
-
-    const keys = resolvePermitKeys(pane, 'claude', 'approve');
-    expect(keys).toEqual(['1']);
-
-    sendKeyNames(pane, keys); // real send-keys against the private server
-    expect(await waitForScreen(pane, 'proceed?1')).toBe(true);
-    tm(['kill-session', '-t', name]);
-  });
-
-  test('scrape confirms the same pane reads PERMIT for the whole loop', () => {
-    const { name, pane } = newSession();
+    const { name, pane, output } = await inputReceiver('\x1b[?2004l');
     writeStatus(pane, name, { state: 'idle' });
-    paintLiteral(pane, 'Do you want to proceed?');
-    // Fork-path fusion sees the on-screen prompt and reports PERMIT.
-    const states = fullRefreshStates(dirs);
-    expect(states.find((s) => s.paneId === pane)?.status).toBe(AgentStatus.PERMIT);
-    tm(['kill-session', '-t', name]);
+    expect(fleet(['send', name, 'plain café\nsecond line']).code).toBe(0);
+    await expectInput(output, 'plain café\x1b\rsecond line\r');
   });
 });
 
@@ -729,16 +574,42 @@ suite('observability JSON (compiled binary)', () => {
   test('status --json distinguishes a cached snapshot from tmux unavailable', () => {
     const { name, pane } = newSession();
     writeStatus(pane, name, { state: 'done' });
-    const state = fullRefreshStates(dirs).find((candidate) => candidate.paneId === pane)!;
-    const liveEnv = process.env.TMUX;
     const staleEnv = `${join(root, 'unreachable.sock')},0,0`;
-    process.env.TMUX = staleEnv;
-    __resetSnapshotCacheForTests();
-    writeAgentSnapshot([state]);
-    const cachePath = snapshotCacheFilePath();
-    process.env.TMUX = liveEnv;
+    const uid = process.geteuid ? process.geteuid() : 0;
+    const cacheDir = join(root, `fleet-${uid}`);
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const cachePath = join(cacheDir, 'agents-unreachable.sock.json');
+    const paneNum = Number(pane.slice(1));
+    writeFileSync(
+      cachePath,
+      JSON.stringify({
+        version: 1,
+        writtenAt: Date.now(),
+        states: [
+          {
+            paneId: pane,
+            paneNum,
+            session: name,
+            window: '0',
+            windowId: '@0',
+            claudeName: null,
+            agentName: null,
+            customName: null,
+            status: 'DONE',
+            tool: null,
+            project: null,
+            branch: null,
+            git: null,
+            ports: [],
+            ts: nowSec(),
+            agentType: 'claude',
+            tracking: 'hook',
+          },
+        ],
+      }),
+    );
 
-    const r = fleet(['status', '--json', pane], { TMUX: staleEnv });
+    const r = fleet(['status', '--json', pane], { TMUX: staleEnv, TMPDIR: root });
     expect(r.code).toBe(0);
     const env = JSON.parse(r.stdout);
     expect(env.outcome).toBe('stale_data');

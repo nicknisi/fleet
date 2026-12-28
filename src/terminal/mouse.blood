@@ -1,0 +1,164 @@
+namespace fleet.terminal
+
+@derive(Copy, Eq, Show)
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    ScrollUp,
+    ScrollDown,
+    Other,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MouseEventKind {
+    Press,
+    Release,
+    Move,
+}
+
+@derive(Copy, Eq, Show)
+pub struct MouseEvent {
+    pub button: MouseButton,
+    pub x: u64,
+    pub y: u64,
+    pub kind: MouseEventKind,
+}
+
+pub fn is_mouse_sequence(data: [u8]) -> bool {
+    data.len() >= 3u64 && data[0u64] == 0x1bu8 && data[1u64] == 0x5bu8 && data[2u64] == 0x3cu8
+}
+
+priv fn scan_mouse_report_end(data: [u8], start: u64) -> Option<u64> {
+    let n = data.len()
+    if start + 6u64 > n { return .None }
+    if data[start] != 0x1bu8 || data[start + 1u64] != 0x5bu8 || data[start + 2u64] != 0x3cu8 {
+        return .None
+    }
+    let p = start + 3u64
+    let d1 = p
+    while p < n && data[p] >= 0x30u8 && data[p] <= 0x39u8 { p += 1u64 }
+    if p == d1 || p >= n || data[p] != 0x3bu8 { return .None }
+    p += 1u64
+    let d2 = p
+    while p < n && data[p] >= 0x30u8 && data[p] <= 0x39u8 { p += 1u64 }
+    if p == d2 || p >= n || data[p] != 0x3bu8 { return .None }
+    p += 1u64
+    let d3 = p
+    while p < n && data[p] >= 0x30u8 && data[p] <= 0x39u8 { p += 1u64 }
+    if p == d3 || p >= n { return .None }
+    if data[p] == 0x4du8 || data[p] == 0x6du8 {
+        .Some(p + 1u64)
+    } else {
+        .None
+    }
+}
+
+priv fn copy_slice(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(data[start..end])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Split complete mouse-only batches into individual SGR mouse reports.
+/// Mixed or incomplete batches are preserved byte-for-byte as a single chunk.
+pub fn split_mouse_events(data: [u8]) -> Vec<Vec<u8>> {
+    if !is_mouse_sequence(data) {
+        return [copy_slice(data, 0u64, data.len())]
+    }
+    let chunks: Vec<Vec<u8>> = []
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos < n {
+        let .Some(end) = scan_mouse_report_end(data, pos) else {
+            return [copy_slice(data, 0u64, n)]
+        }
+        chunks.push(copy_slice(data, pos, end))
+        pos = end
+    }
+    if chunks.len() > 1u64 {
+        chunks
+    } else {
+        [copy_slice(data, 0u64, n)]
+    }
+}
+
+priv fn parse_ascii_u64(data: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b = data[i]
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parse a single SGR mouse event (`\x1b[<button;x;yM` or `\x1b[<button;x;ym`).
+pub fn parse_mouse_event(data: [u8]) -> Option<MouseEvent> {
+    let n = data.len()
+    if n < 6u64 { return .None }
+    if data[0u64] != 0x1bu8 || data[1u64] != 0x5bu8 || data[2u64] != 0x3cu8 { return .None }
+
+    let end: Option<u64> = .None
+    let is_release = false
+    for i in 3u64..n {
+        let b = data[i]
+        if b == 0x4du8 {
+            end = .Some(i)
+            break
+        }
+        if b == 0x6du8 {
+            end = .Some(i)
+            is_release = true
+            break
+        }
+    }
+    let .Some(end_idx) = end else { return .None }
+
+    // Find the two ';' separators in data[3..end_idx]
+    let semi1: Option<u64> = .None
+    let semi2: Option<u64> = .None
+    for i in 3u64..end_idx {
+        if data[i] == 0x3bu8 {
+            if semi1.is_none() {
+                semi1 = .Some(i)
+            } else if semi2.is_none() {
+                semi2 = .Some(i)
+            } else {
+                return .None
+            }
+        }
+    }
+    let .Some(s1) = semi1 else { return .None }
+    let .Some(s2) = semi2 else { return .None }
+
+    let .Some(code) = parse_ascii_u64(data, 3u64, s1) else { return .None }
+    let .Some(x) = parse_ascii_u64(data, s1 + 1u64, s2) else { return .None }
+    let .Some(y) = parse_ascii_u64(data, s2 + 1u64, end_idx) else { return .None }
+
+    let is_motion = (code & 0x20u64) != 0u64
+    let is_wheel = (code & 0x40u64) != 0u64
+    let button_bits = code & 0x03u64
+
+    let button = if is_wheel {
+        if button_bits == 0u64 { MouseButton.ScrollUp } else { MouseButton.ScrollDown }
+    } else {
+        match button_bits {
+            0u64 => MouseButton.Left,
+            1u64 => MouseButton.Middle,
+            2u64 => MouseButton.Right,
+            _ => MouseButton.Other,
+        }
+    }
+
+    let kind = if is_motion {
+        MouseEventKind.Move
+    } else if is_release {
+        MouseEventKind.Release
+    } else {
+        MouseEventKind.Press
+    }
+
+    .Some(MouseEvent { button, x, y, kind })
+}

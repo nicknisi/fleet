@@ -1,0 +1,110 @@
+namespace fleet.state
+
+@derive(Copy, Eq, Show)
+pub enum SelectorKind {
+    Pane,
+    Window,
+    SessionWindow,
+    Session,
+}
+
+@derive(Eq, Show)
+pub struct Selectable {
+    pub pane_id: str,
+    pub window_id: str,
+    pub session: str,
+    pub window: str,
+}
+
+pub struct SelectorMatch {
+    pub raw: str,
+    pub kind: SelectorKind,
+    pub session: Option<str>,
+    pub window: Option<str>,
+    pub indices: Vec<u64>,
+}
+
+pub fn selector_kind(raw: str) -> SelectorKind {
+    if raw.starts_with("%") { return .Pane }
+    if raw.starts_with("@") { return .Window }
+    if raw.contains(":") { return .SessionWindow }
+    .Session
+}
+
+pub fn resolve_selector_indices(raw: str, items: [Selectable]) -> SelectorMatch {
+    let kind = selector_kind(raw)
+    let indices: Vec<u64> = []
+    match kind {
+        .Pane => {
+            for i in 0u64..items.len() {
+                if items[i].pane_id == raw { indices.push(i) }
+            }
+            SelectorMatch { raw: raw.clone(), kind, session: .None, window: .None, indices: move indices }
+        }
+        .Window => {
+            for i in 0u64..items.len() {
+                if items[i].window_id == raw { indices.push(i) }
+            }
+            SelectorMatch { raw: raw.clone(), kind, session: .None, window: .None, indices: move indices }
+        }
+        .SessionWindow => {
+            let idx = raw.find(":") catch { _ => 0u64 }
+            let sess = raw[0u64..idx].clone()
+            let win = raw[(idx + 1u64)..raw.len()].clone()
+            for i in 0u64..items.len() {
+                if items[i].session == sess && items[i].window == win { indices.push(i) }
+            }
+            SelectorMatch {
+                raw: raw.clone(),
+                kind,
+                session: .Some(sess),
+                window: .Some(win),
+                indices: move indices,
+            }
+        }
+        .Session => {
+            for i in 0u64..items.len() {
+                if items[i].session == raw { indices.push(i) }
+            }
+            SelectorMatch {
+                raw: raw.clone(),
+                kind,
+                session: .Some(raw.clone()),
+                window: .None,
+                indices: move indices,
+            }
+        }
+    }
+}
+
+pub fn selectables_from_states(states: [AgentState]) -> Vec<Selectable> {
+    let out: Vec<Selectable> = []
+    for s in states {
+        out.push(Selectable {
+            pane_id: s.pane_id.clone(),
+            window_id: s.window_id.clone(),
+            session: s.session.clone(),
+            window: s.window.clone(),
+        })
+    }
+    out
+}
+
+pub fn resolve_state_selector(raw: str, states: [AgentState]) -> (SelectorMatch, Vec<AgentState>) {
+    let sels = selectables_from_states(states)
+    let m = resolve_selector_indices(raw, sels.view_of())
+    let matched: Vec<AgentState> = []
+    for idx in m.indices {
+        matched.push(states[idx].clone())
+    }
+    (move m, move matched)
+}
+
+pub fn describe_selector(raw: str, kind: SelectorKind) -> str {
+    match kind {
+        .Pane => "pane '$raw'",
+        .Window => "window '$raw'",
+        .SessionWindow => "session:window '$raw'",
+        .Session => "session '$raw'",
+    }
+}

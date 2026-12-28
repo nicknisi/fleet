@@ -1,0 +1,140 @@
+namespace fleet.terminal
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Light,
+    Dark,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StateColorKey {
+    Permit,
+    Question,
+    Done,
+    Busy,
+    Idle,
+    Shell,
+    Down,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThemeColor {
+    Ansi { code: u8 },
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct StatePalette {
+    pub permit: ThemeColor,
+    pub question: ThemeColor,
+    pub done: ThemeColor,
+    pub busy: ThemeColor,
+    pub idle: ThemeColor,
+    pub shell: ThemeColor,
+    pub down: ThemeColor,
+}
+
+pub fn serialize_theme_color(color: ThemeColor, enabled: bool) -> str {
+    if !enabled { return "" }
+    match color {
+        .Ansi { code } => "\x1b[${code}m",
+        .Rgb { r, g, b } => "\x1b[38;2;${r};${g};${b}m",
+    }
+}
+
+pub const MOCHA_PALETTE: StatePalette = StatePalette {
+    permit: ThemeColor.Rgb { r: 243u8, g: 139u8, b: 168u8 },
+    question: ThemeColor.Rgb { r: 243u8, g: 139u8, b: 168u8 },
+    done: ThemeColor.Rgb { r: 166u8, g: 227u8, b: 161u8 },
+    busy: ThemeColor.Rgb { r: 249u8, g: 226u8, b: 175u8 },
+    idle: ThemeColor.Rgb { r: 147u8, g: 153u8, b: 178u8 },
+    shell: ThemeColor.Rgb { r: 108u8, g: 112u8, b: 134u8 },
+    down: ThemeColor.Rgb { r: 69u8, g: 71u8, b: 90u8 },
+}
+
+pub const LATTE_PALETTE: StatePalette = StatePalette {
+    permit: ThemeColor.Rgb { r: 210u8, g: 15u8, b: 57u8 },
+    question: ThemeColor.Rgb { r: 210u8, g: 15u8, b: 57u8 },
+    done: ThemeColor.Rgb { r: 64u8, g: 160u8, b: 43u8 },
+    busy: ThemeColor.Rgb { r: 163u8, g: 103u8, b: 20u8 },
+    idle: ThemeColor.Rgb { r: 108u8, g: 111u8, b: 133u8 },
+    shell: ThemeColor.Rgb { r: 156u8, g: 160u8, b: 176u8 },
+    down: ThemeColor.Rgb { r: 188u8, g: 192u8, b: 204u8 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColorConfig {
+    pub enabled: bool,
+    pub palette: StatePalette,
+    pub mode: Option<ThemeMode>,
+}
+
+pub fn ColorConfig.default_dark(enabled: bool) -> ColorConfig {
+    ColorConfig {
+        enabled,
+        palette: MOCHA_PALETTE,
+        mode: .Some(.Dark),
+    }
+}
+
+pub fn ColorConfig.from_env() -> ColorConfig needs { std.sys.Env, std.sys.Stdio } {
+    let is_tty = std.sys.Stdio.is_tty(1i32)
+    let no_color = match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    ColorConfig.default_dark(is_tty && !no_color)
+}
+
+pub fn ColorConfig.set_theme_mode(mut c: ColorConfig, mode: ThemeMode) {
+    c.palette = match mode {
+        .Light => LATTE_PALETTE,
+        .Dark => MOCHA_PALETTE,
+    }
+    c.mode = .Some(mode)
+}
+
+pub fn ColorConfig.set_state_palette(mut c: ColorConfig, palette: StatePalette) {
+    c.palette = palette
+    c.mode = .None
+}
+
+pub fn ColorConfig.disable(mut c: ColorConfig) {
+    c.enabled = false
+}
+
+priv fn emit_code(c: ColorConfig, seq: str) -> str {
+    if c.enabled { seq.clone() } else { "" }
+}
+
+pub fn ColorConfig.reset(c: ColorConfig) -> str { emit_code(c, "\x1b[0m") }
+pub fn ColorConfig.bold(c: ColorConfig) -> str { emit_code(c, "\x1b[1m") }
+pub fn ColorConfig.dim(c: ColorConfig) -> str { emit_code(c, "\x1b[2m") }
+pub fn ColorConfig.red(c: ColorConfig) -> str { emit_code(c, "\x1b[0;31m") }
+pub fn ColorConfig.green(c: ColorConfig) -> str { emit_code(c, "\x1b[0;32m") }
+pub fn ColorConfig.blue(c: ColorConfig) -> str { emit_code(c, "\x1b[0;34m") }
+pub fn ColorConfig.purple(c: ColorConfig) -> str { emit_code(c, "\x1b[0;35m") }
+pub fn ColorConfig.cyan(c: ColorConfig) -> str { emit_code(c, "\x1b[0;36m") }
+pub fn ColorConfig.cyan_bold(c: ColorConfig) -> str { emit_code(c, "\x1b[1;36m") }
+pub fn ColorConfig.yellow(c: ColorConfig) -> str { emit_code(c, "\x1b[0;33m") }
+pub fn ColorConfig.yellow_bold(c: ColorConfig) -> str { emit_code(c, "\x1b[1;33m") }
+pub fn ColorConfig.green_bold(c: ColorConfig) -> str { emit_code(c, "\x1b[1;32m") }
+pub fn ColorConfig.white_bold(c: ColorConfig) -> str { emit_code(c, "\x1b[1;37m") }
+pub fn ColorConfig.gray(c: ColorConfig) -> str { emit_code(c, "\x1b[0;90m") }
+pub fn ColorConfig.underline(c: ColorConfig) -> str { emit_code(c, "\x1b[4m") }
+
+pub fn ColorConfig.sel_bg(c: ColorConfig) -> str {
+    if !c.enabled { return "" }
+    match c.mode {
+        .Some(.Light) => "\x1b[48;2;204;208;218m",
+        _ => "\x1b[48;2;49;50;68m",
+    }
+}
+
+pub fn ColorConfig.permit(c: ColorConfig) -> str { serialize_theme_color(c.palette.permit, c.enabled) }
+pub fn ColorConfig.question(c: ColorConfig) -> str { serialize_theme_color(c.palette.question, c.enabled) }
+pub fn ColorConfig.done(c: ColorConfig) -> str { serialize_theme_color(c.palette.done, c.enabled) }
+pub fn ColorConfig.busy(c: ColorConfig) -> str { serialize_theme_color(c.palette.busy, c.enabled) }
+pub fn ColorConfig.idle(c: ColorConfig) -> str { serialize_theme_color(c.palette.idle, c.enabled) }
+pub fn ColorConfig.shell(c: ColorConfig) -> str { serialize_theme_color(c.palette.shell, c.enabled) }
+pub fn ColorConfig.down(c: ColorConfig) -> str { serialize_theme_color(c.palette.down, c.enabled) }

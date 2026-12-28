@@ -1,0 +1,335 @@
+namespace fleet.cli
+
+pub const SIDEBAR_WIDTH: u64 = 34u64
+priv const SIDEBAR_OPTION: str = "@fleet_sidebar"
+priv const CLIENT_OPTION: str = "@fleet_sidebar_client"
+pub const SIDEBAR_CLIENT_FORMAT: str = "#{client_pid}\t#{client_name}\t#{pane_id}\t#{window_id}\t#{client_flags}\t#{window_zoomed_flag}"
+
+@derive(Eq, Show)
+pub struct SidebarClient {
+    pub pid: str,
+    pub name: str,
+    pub pane: str,
+    pub window: str,
+    pub zoomed: bool,
+}
+
+priv fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return false }
+    }
+    true
+}
+
+priv fn is_prefixed_digits(s: str, prefix: u8) -> bool {
+    s.len() >= 2u64 && s.byte(0u64) == prefix && is_digits(s[1u64..s.len()])
+}
+
+priv fn flags_has_control_mode(flags: str) -> bool {
+    for f in flags.split(",") {
+        if f == "control-mode" { return true }
+    }
+    false
+}
+
+pub fn sidebar_clients(output: str) -> Vec<SidebarClient> {
+    let clients: Vec<SidebarClient> = []
+    for line in output.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() < 5u64 { continue }
+        let pid = parts[0u64]
+        let name = parts[1u64]
+        let pane = parts[2u64]
+        let window = parts[3u64]
+        let flags = parts[4u64]
+        let zoomed = parts.len() >= 6u64 && parts[5u64] == "1"
+        if !is_digits(pid) || name.is_empty() || !is_prefixed_digits(pane, 0x25u8) || !is_prefixed_digits(window, 0x40u8) {
+            continue
+        }
+        if flags_has_control_mode(flags) { continue }
+        clients.push(SidebarClient {
+            pid: pid.clone(),
+            name: name.clone(),
+            pane: pane.clone(),
+            window: window.clone(),
+            zoomed,
+        })
+    }
+    clients
+}
+
+pub fn resolve_sidebar_client(
+    clients: [SidebarClient],
+    target: Option<str>,
+    name: Option<str>,
+) -> Option<SidebarClient> {
+    if name is .Some(n) {
+        for c in clients {
+            if c.name == n { return .Some(c.clone()) }
+        }
+        return .None
+    }
+    let matching: Vec<SidebarClient> = []
+    for c in clients {
+        match target {
+            .None => matching.push(c.clone()),
+            .Some(t) if c.pane == t => matching.push(c.clone()),
+            _ => (),
+        }
+    }
+    if matching.len() == 1u64 { .Some(matching[0u64].clone()) } else { .None }
+}
+
+pub fn build_find_args(target: Option<str>) -> Vec<str> {
+    let args: Vec<str> = ["list-panes", "-f", "#{$SIDEBAR_OPTION}", "-F", "#{pane_id}"]
+    if target is .Some(t) {
+        args.push("-t")
+        args.push(t.clone())
+    }
+    args
+}
+
+pub fn build_open_args(target: Option<str>, client_pid: Option<str>, command: [str]) -> Vec<str> {
+    let args: Vec<str> = ["split-window", "-hbf", "-l", "$SIDEBAR_WIDTH", "-P", "-F", "#{pane_id}"]
+    if target is .Some(t) {
+        args.push("-t")
+        args.push(t.clone())
+    }
+    if client_pid is .Some(pid) {
+        args.push("-e")
+        args.push("FLEET_SIDEBAR_CLIENT=$pid")
+    }
+    for c in command {
+        args.push(c.clone())
+    }
+    args
+}
+
+pub fn build_mark_args(pane_id: str) -> Vec<str> {
+    ["set", "-p", "-t", pane_id.clone(), SIDEBAR_OPTION, "1"]
+}
+
+pub fn build_close_args(pane_id: str) -> Vec<str> {
+    ["kill-pane", "-t", pane_id.clone()]
+}
+
+@derive(Eq, Show)
+pub struct SidebarPaneRef {
+    pub pane_id: str,
+    pub window_id: str,
+}
+
+priv fn move_sidebar_args(
+    pane_id: str,
+    target: str,
+    width: u64,
+    source_window: str,
+    source_count: u64,
+) -> Vec<str> {
+    let w = std.num.max(20u64, width)
+    let mv: Vec<str> = ["move-pane", "-d", "-hbf", "-l", "$w", "-s", pane_id.clone(), "-t", target.clone()]
+    if source_count <= 2u64 { return mv }
+    let joined = std.text.join(mv, " ")
+    [
+        "if-shell",
+        "-F",
+        "-t",
+        pane_id.clone(),
+        "#{window_zoomed_flag}",
+        "$joined ; resize-pane -Z -t $source_window",
+        joined,
+    ]
+}
+
+pub fn build_follow_args(
+    pane_id: str,
+    client: SidebarClient,
+    panes: [SidebarPaneRef],
+    width: u64,
+) -> Option<Vec<str>> {
+    if client.zoomed { return .None }
+    let source_win: Option<str> = .None
+    let target_win: Option<str> = .None
+    for p in panes {
+        if p.pane_id == pane_id { source_win = .Some(p.window_id.clone()) }
+        if p.pane_id == client.pane { target_win = .Some(p.window_id.clone()) }
+    }
+    let .Some(sw) = source_win else { return .None }
+    let .Some(tw) = target_win else { return .None }
+    if sw == tw || tw != client.window { return .None }
+    let source_count: u64 = 0u64
+    for p in panes {
+        if p.window_id == sw { source_count += 1u64 }
+    }
+    if source_count < 2u64 { return .None }
+    .Some(move_sidebar_args(pane_id, client.pane, width, sw, source_count))
+}
+
+pub fn follow_sidebar_with(
+    pane_id: str,
+    client_pid: Option<str>,
+    panes: [SidebarPaneRef],
+    width: u64,
+    clients_output: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let clients = sidebar_clients(clients_output)
+    let owner: Option<SidebarClient> = .None
+    if client_pid is .Some(cpid) {
+        for c in clients {
+            if c.pid == cpid {
+                owner = .Some(c.clone())
+                break
+            }
+        }
+    }
+    if owner.is_none() {
+        let cur_win: Option<str> = .None
+        for p in panes {
+            if p.pane_id == pane_id {
+                cur_win = .Some(p.window_id.clone())
+                break
+            }
+        }
+        let candidates: Vec<SidebarClient> = []
+        if cur_win is .Some(w) {
+            for c in clients {
+                if c.window == w { candidates.push(c.clone()) }
+            }
+        }
+        if candidates.len() != 1u64 { return client_pid.clone() }
+        let reclaimed = candidates[0u64].clone()
+        let _ = fleet.tmux.tmux(["set", "-p", "-t", pane_id.clone(), CLIENT_OPTION, reclaimed.pid.clone()])
+        owner = .Some(reclaimed)
+    }
+    let .Some(own) = owner else { return client_pid.clone() }
+    if build_follow_args(pane_id, own, panes, width) is .Some(args) {
+        let _ = fleet.tmux.tmux(args.view_of())
+    }
+    .Some(own.pid)
+}
+
+pub fn follow_sidebar(
+    pane_id: str,
+    client_pid: Option<str>,
+    panes: [SidebarPaneRef],
+    width: u64,
+) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let out = fleet.tmux.tmux(["list-clients", "-F", SIDEBAR_CLIENT_FORMAT]).stdout
+    follow_sidebar_with(pane_id, client_pid, panes, width, out)
+}
+
+priv fn sidebar_command() -> Vec<str> needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? "fleet"
+    [exe, "--sidebar"]
+}
+
+pub fn toggle_sidebar(target: Option<str>, client_name: Option<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if target is .Some(t) && !is_prefixed_digits(t, 0x25u8) {
+        std.sys.Stdio.eprintln("fleet sidebar: --from must be a pane id")
+        return 1u8
+    }
+    let clients_raw = fleet.tmux.tmux_or_null(["list-clients", "-F", SIDEBAR_CLIENT_FORMAT]) ?? ""
+    let clients = sidebar_clients(clients_raw)
+    let client = resolve_sidebar_client(clients.view_of(), target, client_name)
+    if client.is_none() && (client_name.is_some() || !clients.is_empty()) {
+        std.sys.Stdio.eprintln("fleet sidebar: cannot identify the invoking client; pass --client <client-name>")
+        return 1u8
+    }
+    let from: Option<str> = match target {
+        .Some(t) => .Some(t.clone()),
+        .None => match client {
+            .Some(c) => .Some(c.pane.clone()),
+            .None => .None,
+        },
+    }
+
+    let found: Option<str> = match client {
+        .Some(c) => fleet.tmux.tmux_or_null([
+            "list-panes",
+            "-a",
+            "-f",
+            "#{&&:#{$SIDEBAR_OPTION},#{==:#{$CLIENT_OPTION},${c.pid}}}",
+            "-F",
+            "#{pane_id}",
+        ]),
+        .None => {
+            let fargs = build_find_args(from)
+            fleet.tmux.tmux_or_null(fargs.view_of())
+        }
+    }
+
+    if found is .Some(fstr) {
+        let parts = fstr.split("\n")
+        let pane = parts[0u64]
+        if from == .Some(pane.clone()) {
+            let cargs = build_close_args(pane)
+            let _ = fleet.tmux.tmux(cargs.view_of())
+        } else {
+            if from is .Some(from_pane) {
+                let loc = fleet.tmux.tmux_or_null([
+                    "display-message",
+                    "-p",
+                    "-t",
+                    pane.clone(),
+                    "#{window_id}\t#{window_panes}\t#{pane_width}",
+                ]) ?? ""
+                let dest = fleet.tmux.tmux_or_null(["display-message", "-p", "-t", from_pane.clone(), "#{window_id}"])
+                let lparts = loc.split("\t")
+                if lparts.len() >= 3u64 {
+                    let win = lparts[0u64]
+                    let cnt = std.num.parse_u64(lparts[1u64]) ?? 0u64
+                    let w = std.num.parse_u64(lparts[2u64]) ?? SIDEBAR_WIDTH
+                    let w_eff = if w == 0u64 { SIDEBAR_WIDTH } else { w }
+                    if dest != .Some(win.clone()) && cnt > 1u64 {
+                        let margs = move_sidebar_args(pane, from_pane, w_eff, win, cnt)
+                        let _ = fleet.tmux.tmux(margs.view_of())
+                    }
+                }
+            }
+            if client is .Some(c) {
+                let _ = fleet.tmux.tmux(["switch-client", "-c", c.name.clone(), "-t", pane.clone()])
+            }
+            let _ = fleet.tmux.tmux(["select-pane", "-t", pane.clone()])
+        }
+        return 0u8
+    }
+
+    let cpid: Option<str> = match client {
+        .Some(c) => .Some(c.pid.clone()),
+        .None => .None,
+    }
+    let cmd = sidebar_command()
+    let open_args = build_open_args(from, cpid, cmd.view_of())
+    let .Some(created) = fleet.tmux.tmux_or_null(open_args.view_of()) else {
+        std.sys.Stdio.eprintln("fleet sidebar: split-window failed (not inside tmux?)")
+        return 1u8
+    }
+    let mark = build_mark_args(created)
+    let _ = fleet.tmux.tmux(mark.view_of())
+    if client is .Some(c) {
+        let _ = fleet.tmux.tmux(["set", "-p", "-t", created.clone(), CLIENT_OPTION, c.pid.clone()])
+    }
+    0u8
+}
+
+pub fn run_sidebar(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let from: Option<str> = .None
+    let client: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--from" && i + 1u64 < args.len() {
+            from = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if args[i] == "--client" && i + 1u64 < args.len() {
+            client = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    toggle_sidebar(from, client)
+}

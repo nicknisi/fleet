@@ -1,0 +1,321 @@
+namespace fleet.tmux
+
+@derive(Copy, Eq, Show)
+pub enum ControlErrorKind {
+    Error,
+    Exit,
+    Dead,
+}
+
+@derive(Eq, Show)
+pub struct TmuxControlError {
+    pub message: str,
+    pub kind: ControlErrorKind,
+}
+
+/// Build the argv (excluding "tmux") for `tmux -C attach-session -f no-output`.
+pub fn attach_args(tmux_env: Option<str>) -> Vec<str> {
+    let args: Vec<str> = []
+    if tmux_env is .Some(v) && !v.is_empty() {
+        let parts = v.split(",")
+        if !parts.is_empty() && !parts[0u64].is_empty() {
+            args.push("-S")
+            args.push(parts[0u64].clone())
+        }
+    }
+    args.push("-u")
+    args.push("-C")
+    args.push("attach-session")
+    args.push("-f")
+    args.push("no-output")
+    args
+}
+
+/// Build `KEY=VALUE` entries for the control child, stripping `TMUX`.
+pub fn child_env_without_tmux(vars: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in vars {
+        if pair.0 == "TMUX" { continue }
+        out.push("${pair.0}=${pair.1}")
+    }
+    out
+}
+
+pub fn capture_commands(buf: str, pane_id: str, temp_file: str, ansi: bool) -> (str, str, str) {
+    let flag = if ansi { " -e" } else { "" }
+    (
+        "capture-pane$flag -b $buf -t $pane_id",
+        "save-buffer -b $buf $temp_file",
+        "delete-buffer -b $buf",
+    )
+}
+
+priv const CONTROL_CMD_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+pub struct TmuxControlClient {
+    priv child: std.sys.IoChild,
+    priv protocol: ControlProtocol,
+    priv dead: bool,
+    priv buffer_name: str,
+    priv temp_file: str,
+    priv sync_counter: u64,
+    priv wake_pending: bool,
+    priv pending_blocks: Vec<ProtocolEvent>,
+}
+
+priv fn resolve_tmpdir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) if !v.is_empty() => v,
+        _ => "/tmp",
+    }
+}
+
+pub fn TmuxControlClient.connect() -> TmuxControlClient
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs }
+    fails { TmuxControlError }
+{
+    let pid = std.sys.Process.pid()
+    let args = attach_args(std.sys.Env.var("TMUX"))
+    let env_entries = child_env_without_tmux(std.sys.Env.vars().view_of())
+    let cmd = std.sys.Command {
+        program: "tmux",
+        args: move args,
+        cwd: "",
+        env: .Some(move env_entries),
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        e => fail TmuxControlError { message: "$e", kind: .Dead }
+    }
+    let tmp = resolve_tmpdir()
+    let client = TmuxControlClient {
+        child: move child,
+        protocol: ControlProtocol.new(),
+        dead: false,
+        buffer_name: "fleet-$pid",
+        temp_file: std.path.join(tmp, "fleet-capture-$pid"),
+        sync_counter: 0u64,
+        wake_pending: false,
+        pending_blocks: [],
+    }
+    // Sync barrier aligns the pipe past any unsolicited attach/hook blocks (flags=0).
+    let init_err: Option<TmuxControlError> = try {
+        client.sync()?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if init_err is .Some(e) {
+        client.close()
+        fail e
+    }
+    client
+}
+
+priv fn drain_events_into_client(mut c: TmuxControlClient, move events: Vec<ProtocolEvent>) {
+    for ev in move events {
+        match ev {
+            .Block { tag, body, is_error, is_client } => {
+                // Ignore unsolicited non-client blocks (flags=0: attach greetings, hooks).
+                if is_client {
+                    c.pending_blocks.push(ProtocolEvent.Block { tag, body, is_error, is_client })
+                }
+            }
+            .Wake { .. } => {
+                c.wake_pending = true
+            }
+            .Exit => {
+                c.dead = true
+                c.pending_blocks.push(.Exit)
+            }
+            .Notification { .. } => (),
+        }
+    }
+}
+
+priv fn pop_front_event(mut v: Vec<ProtocolEvent>) -> Option<ProtocolEvent> {
+    if v.is_empty() { return .None }
+    let drained = std.mem.take(mut v)
+    let rest: Vec<ProtocolEvent> = []
+    let first: Option<ProtocolEvent> = .None
+    let idx: u64 = 0u64
+    for item in move drained {
+        if idx == 0u64 {
+            first = .Some(move item)
+        } else {
+            rest.push(move item)
+        }
+        idx += 1u64
+    }
+    v = move rest
+    first
+}
+
+pub fn TmuxControlClient.await_next_block(mut c: TmuxControlClient) -> str fails { TmuxControlError } {
+    while true {
+        if pop_front_event(mut c.pending_blocks) is .Some(ev) {
+            match ev {
+                .Block { body, is_error, .. } => {
+                    if is_error {
+                        fail TmuxControlError { message: body, kind: .Error }
+                    }
+                    return body
+                }
+                .Exit => {
+                    c.dead = true
+                    fail TmuxControlError { message: "tmux exited", kind: .Exit }
+                }
+                _ => continue,
+            }
+        }
+        if c.dead {
+            fail TmuxControlError { message: "tmux exited", kind: .Dead }
+        }
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let read_res: Result<u64, std.sys.IoError> = try {
+            let n = c.child.read_stdout_within(mut buf, CONTROL_CMD_TIMEOUT_NS)?
+            Result.Ok(n)
+        } catch {
+            e => Result.Err(e)
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    c.dead = true
+                    fail TmuxControlError { message: "tmux stdout closed", kind: .Exit }
+                }
+                let text = buf.to_str() ?? ""
+                let events = c.protocol.feed(text)
+                drain_events_into_client(mut c, move events)
+            }
+            .Err(e) => {
+                c.dead = true
+                fail TmuxControlError { message: "$e", kind: .Exit }
+            }
+        }
+    }
+    fail TmuxControlError { message: "tmux exited", kind: .Dead }
+}
+
+/// Non-blocking poll for unsolicited wake notifications (%window-pane-changed, %layout-change, etc.).
+pub fn TmuxControlClient.poll_wakes(mut c: TmuxControlClient) -> bool {
+    if !c.dead {
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        let read_res: Result<u64, std.sys.IoError> = try {
+            let n = c.child.read_stdout_within(mut buf, 0u64)?
+            Result.Ok(n)
+        } catch {
+            e => Result.Err(e)
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    c.dead = true
+                } else {
+                    let text = buf.to_str() ?? ""
+                    let events = c.protocol.feed(text)
+                    drain_events_into_client(mut c, move events)
+                }
+            }
+            .Err(e) => {
+                if e.kind != .TimedOut {
+                    c.dead = true
+                }
+            }
+        }
+    }
+    let w = c.wake_pending
+    c.wake_pending = false
+    w
+}
+
+pub fn TmuxControlClient.is_dead(c: TmuxControlClient) -> bool {
+    c.dead
+}
+
+pub fn TmuxControlClient.run(mut c: TmuxControlClient, cmd: str) -> str fails { TmuxControlError } {
+    if c.dead {
+        fail TmuxControlError { message: "tmux exited", kind: .Dead }
+    }
+    let line = "$cmd\n"
+    let write_err: Option<str> = try {
+        c.child.write_all(std.bytes.of_str(line).view_of())?
+        .None
+    } catch {
+        e => .Some("$e")
+    }
+    if write_err is .Some(msg) {
+        c.dead = true
+        fail TmuxControlError { message: msg, kind: .Exit }
+    }
+    c.await_next_block()?
+}
+
+pub fn TmuxControlClient.sync(mut c: TmuxControlClient) needs { std.sys.Process } fails { TmuxControlError } {
+    if c.dead {
+        fail TmuxControlError { message: "tmux exited", kind: .Dead }
+    }
+    c.sync_counter += 1u64
+    let marker = "fleet-sync-${std.sys.Process.pid()}-${c.sync_counter}"
+    let line = "display-message -p $marker\n"
+    let write_err: Option<str> = try {
+        c.child.write_all(std.bytes.of_str(line).view_of())?
+        .None
+    } catch {
+        e => .Some("$e")
+    }
+    if write_err is .Some(msg) {
+        c.dead = true
+        fail TmuxControlError { message: msg, kind: .Exit }
+    }
+    while true {
+        let body = c.await_next_block()?
+        if body == marker { return }
+    }
+}
+
+pub fn TmuxControlClient.capture_pane(mut c: TmuxControlClient, pane_id: str, ansi: bool) -> str
+    needs { std.sys.Fs }
+    fails { TmuxControlError }
+{
+    let (cap, save, del) = capture_commands(c.buffer_name, pane_id, c.temp_file, ansi)
+    let result: Result<str, TmuxControlError> = try {
+        let _ = c.run(cap)?
+        let _ = c.run(save)?
+        let text = try { std.sys.Fs.read_text(c.temp_file)? } catch {
+            std.sys.IoError { .. } => fail TmuxControlError { message: "failed to read capture file", kind: .Error },
+            std.Malformed { .. } => fail TmuxControlError { message: "invalid utf-8 in capture file", kind: .Error },
+        }
+        Result.Ok(text)
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = try { c.run(del)? } catch { _ => "" }
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn TmuxControlClient.close(move c: TmuxControlClient) needs { std.sys.Process, std.sys.Fs } {
+    let TmuxControlClient { child, temp_file, .. } = move c
+    let _ = try { child.write_all(b"detach-client\n")? } catch { _ => () }
+    child.close_stdin()
+    let exited = (try { child.wait_within(500_000_000u64)? } catch { _ => .None }).is_some()
+    if exited {
+        let _ = try { child.wait()? } catch { _ => std.sys.Exit.Unknown }
+    } else {
+        child.abort()
+    }
+    let _ = try { std.sys.Fs.remove(temp_file)? } catch { _ => () }
+}

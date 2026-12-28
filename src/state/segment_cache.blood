@@ -1,0 +1,100 @@
+namespace fleet.state
+
+priv const SEGMENT_HEARTBEAT_MS: i64 = 3_000i64
+
+priv fn is_safe_socket_char(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8)
+        || (b >= 0x61u8 && b <= 0x7au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || b == 0x2eu8
+        || b == 0x5fu8
+        || b == 0x2du8
+}
+
+pub fn tmux_socket_id_from(tmux_env: Option<str>) -> str {
+    let .Some(tmux) = tmux_env else { return "default" }
+    if tmux.is_empty() { return "default" }
+    let comma_parts = tmux.split(",")
+    if comma_parts.is_empty() || comma_parts[0u64].is_empty() { return "default" }
+    let first = comma_parts[0u64]
+    let slash_parts = first.split("/")
+    let base = slash_parts[slash_parts.len() - 1u64]
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    for i in 0u64..base.len() {
+        let b = base.byte(i)
+        if is_safe_socket_char(b) {
+            out.push_byte(b)
+        }
+    }
+    let sanitized = out.to_str() ?? ""
+    if sanitized.is_empty() { "default" } else { sanitized }
+}
+
+pub fn tmux_socket_id() -> str needs { std.sys.Env } {
+    tmux_socket_id_from(std.sys.Env.var("TMUX"))
+}
+
+pub fn resolve_tmpdir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) if !v.is_empty() => v,
+        _ => "/tmp",
+    }
+}
+
+pub fn segment_cache_file_path() -> str needs { std.sys.Env } {
+    let uid = std.os.current_euid() ?? 0u32
+    std.path.join(resolve_tmpdir(), "fleet-statusline-$uid-${tmux_socket_id()}.cache")
+}
+
+pub struct SegmentCacheState {
+    priv last_path: str = "",
+    priv last_segment: str = "",
+    priv last_written_ms: i64 = 0i64,
+    priv has_written: bool = false,
+}
+
+pub fn SegmentCacheState.new() -> SegmentCacheState {
+    SegmentCacheState {}
+}
+
+pub fn SegmentCacheState.write_at(
+    mut sc: SegmentCacheState,
+    segment: str,
+    now_ms: i64,
+) needs { std.sys.Env, std.sys.Fs } {
+    let path = segment_cache_file_path()
+    if sc.has_written
+        && sc.last_path == path
+        && sc.last_segment == segment
+        && now_ms >= sc.last_written_ms
+        && (now_ms - sc.last_written_ms) < SEGMENT_HEARTBEAT_MS
+    {
+        return
+    }
+    let ok = try {
+        write_file_atomic(path, segment)?
+        true
+    } catch {
+        _ => false
+    }
+    if ok {
+        sc.last_path = path
+        sc.last_segment = segment.clone()
+        sc.last_written_ms = now_ms
+        sc.has_written = true
+    }
+}
+
+pub fn write_segment_cache_once(segment: str) needs { std.sys.Env, std.sys.Fs } {
+    let path = segment_cache_file_path()
+    let _ = try { write_file_atomic(path, segment)? } catch { _ => () }
+}
+
+pub fn read_fresh_segment_cache(max_age_secs: i64) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = segment_cache_file_path()
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return .None }
+    let now_ns = std.sys.Clock.wall().ns
+    let age_ns = now_ns - st.modified.ns
+    if age_ns > max_age_secs * 1_000_000_000i64 { return .None }
+    try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}

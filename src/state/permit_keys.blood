@@ -1,0 +1,95 @@
+namespace fleet.state
+
+@derive(Copy, Eq, Show)
+pub enum PermitAction {
+    Approve,
+    Deny,
+}
+
+@derive(Eq, Show)
+pub struct PermitError {
+    pub message: str,
+}
+
+pub fn resolve_permit_keys_from_lines(
+    lines: [str],
+    manifest: DetectionManifest,
+    action: PermitAction,
+    preview_screen: Option<str> = .None,
+) -> Vec<str> fails { PermitError } {
+    if detect_from_pane_content(lines, manifest).status != .Some(.Permit) {
+        fail PermitError { message: "No current permission dialog; inspect the target or use passthrough" }
+    }
+    if manifest.agent == "agy" {
+        let all_lines: Vec<str> = []
+        for l in lines { all_lines.push(l.clone()) }
+        let live = std.text.join(
+            fleet.tmux.process_capture_output(
+                fleet.terminal.strip_ansi(std.text.join(all_lines, "\n")),
+                lines.len(),
+            ),
+            "\n",
+        )
+        let shown: Option<str> = match preview_screen {
+            .Some(ps) => .Some(std.text.join(
+                fleet.tmux.process_capture_output(fleet.terminal.strip_ansi(ps), lines.len()),
+                "\n",
+            )),
+            .None => .None,
+        }
+        if shown != .Some(live) {
+            fail PermitError { message: "Antigravity permission preview changed; inspect it and try again" }
+        }
+    }
+    let start = if lines.len() > manifest.lines_from_bottom {
+        lines.len() - manifest.lines_from_bottom
+    } else {
+        0u64
+    }
+    let tail: Vec<str> = []
+    for i in start..lines.len() {
+        tail.push(lines[i].clone())
+    }
+    let bottom_text = fleet.terminal.strip_ansi(std.text.join(tail, "\n"))
+
+    for rule in manifest.rules {
+        if rule.state != .Permit { continue }
+        if rule_matches(rule, bottom_text) {
+            let keys = match action {
+                .Approve => rule.approve_keys,
+                .Deny => rule.deny_keys,
+            }
+            if keys is .Some(ks) && !ks.is_empty() {
+                return ks.clone()
+            }
+            break
+        }
+    }
+
+    let defaults = match action {
+        .Approve => manifest.approve_keys,
+        .Deny => manifest.deny_keys,
+    }
+    if defaults is .Some(ds) && !ds.is_empty() {
+        return ds.clone()
+    }
+    match action {
+        .Approve => ["y"],
+        .Deny => ["n"],
+    }
+}
+
+pub fn resolve_permit_keys(
+    pane_id: str,
+    agent: str,
+    action: PermitAction,
+    preview_screen: Option<str> = .None,
+) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { PermitError }
+{
+    let effective = if agent.is_empty() { "claude" } else { agent }
+    let manifest = load_detection_manifest(effective)
+    let lines = capture_pane_lines(pane_id)
+    resolve_permit_keys_from_lines(lines.view_of(), manifest, action, preview_screen)?
+}

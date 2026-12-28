@@ -1,0 +1,184 @@
+namespace fleet.cli
+
+priv const PI_STATUS_DIR_CONFIG: str = "~/.cache/pi-status"
+
+priv fn pi_agent_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(std.path.join(home, ".pi"), "agent")
+}
+
+priv fn pi_settings_path() -> str needs { std.sys.Env } {
+    std.path.join(pi_agent_dir(), "settings.json")
+}
+
+priv fn pi_extension_link() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(pi_agent_dir(), "extensions"), "fleet-pi.ts")
+}
+
+priv fn canonical_pi_pkg_source(package_dir: str) -> str needs { std.sys.Env } {
+    let rel = std.path.relative(pi_agent_dir(), package_dir)
+    if rel.is_empty() { "." } else { rel }
+}
+
+pub fn pi_package_entry_matches(entry: view std.json.Value, package_dir: str, rel_dir: str) -> bool {
+    if entry.as_str() is .Some(s) {
+        return s == package_dir || s == rel_dir
+    }
+    if entry.is_object() {
+        if fleet.json.get_str(entry, "source") is .Some(s) {
+            return s == package_dir || s == rel_dir
+        }
+    }
+    false
+}
+
+priv fn legacy_pi_package_dir(ext_link: str) -> Option<str> needs { std.sys.Fs } {
+    let target = try { std.sys.Fs.read_link(ext_link)? } catch { _ => return .None }
+    let resolved = if target.starts_with("/") {
+        target
+    } else {
+        let base = try { std.path.parent(ext_link)? } catch { _ => "" }
+        std.path.normalize(std.path.join(base, target))
+    }
+    try { Option.Some(std.path.parent(resolved)?) } catch { _ => .None }
+}
+
+pub fn run_install_pi() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(fleet_dir) = fleet_plugin_dir() else {
+        let msg = "fleet install pi failed: could not find a plugin directory containing hooks/hooks.json.\nWithout it there is no fleet-pi extension to register with pi.\nIf fleet was installed via Homebrew, the package may be missing the hooks/ directory — try upgrading.\n"
+        let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+        return 1u8
+    }
+    let package_dir = std.path.join(std.path.join(fleet_dir, "hooks"), "pi")
+    let ext_src = std.path.join(package_dir, "fleet-pi.ts")
+    let manifest_src = std.path.join(package_dir, "package.json")
+    if !exists_follow(ext_src) || !exists_follow(manifest_src) {
+        std.sys.Stdio.eprintln("fleet install pi failed: fleet-pi package not found at $package_dir")
+        return 1u8
+    }
+
+    let seed = seeded_agent_dirs()
+    let settings_path = pi_settings_path()
+    let doc: std.json.Value = if exists_follow(settings_path) {
+        if (try { Option.Some(std.sys.Fs.read_text(settings_path)?) } catch { _ => .None }) is .Some(raw) {
+            fleet.json.parse(raw) ?? (fleet.json.parse("{}") ?? std.json.Value.Null)
+        } else {
+            fleet.json.parse("{}") ?? std.json.Value.Null
+        }
+    } else {
+        fleet.json.parse("{}") ?? std.json.Value.Null
+    }
+
+    let rel_dir = canonical_pi_pkg_source(package_dir)
+    let arr_w = std.json.Writer.new()
+    arr_w.begin_array()
+    let already = false
+    if doc.get_view("packages") is .Some(pkgs) && pkgs.is_array() {
+        for i in 0u64..pkgs.len() {
+            if pkgs.at_view(i) is .Some(el) {
+                if pi_package_entry_matches(el, package_dir, rel_dir) { already = true }
+                let _ = try { arr_w.raw(el.encode())? } catch { _ => () }
+            }
+        }
+    }
+    if !already {
+        arr_w.str(rel_dir)
+    }
+    arr_w.end_array()
+
+    if fleet.json.parse(arr_w.finish()) is .Some(new_pkgs) {
+        if fleet.json.update_object(doc, [("packages", new_pkgs)]) is .Some(updated) {
+            let _ = try { std.sys.Fs.make_dir_all(pi_agent_dir())? } catch { _ => () }
+            let _ = try { std.sys.write_text(settings_path, pretty_json_str(updated.encode()))? } catch { _ => () }
+        }
+    }
+
+    let ext_link = pi_extension_link()
+    let had_legacy = std.sys.Fs.exists(ext_link) ?? false
+    if had_legacy {
+        let _ = try { std.sys.Fs.remove(ext_link)? } catch { _ => () }
+    }
+
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Registered ${with_tilde(package_dir)} in ${with_tilde(settings_path)}\n").view_of())? } catch { _ => () }
+    if had_legacy {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Removed legacy ${with_tilde(ext_link)}\n").view_of())? } catch { _ => () }
+    }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let pi_status = fleet.agents.pi_status_dir(home)
+    let _ = try { std.sys.Fs.make_dir_all(pi_status)? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Created ${with_tilde(pi_status)}\n").view_of())? } catch { _ => () }
+
+    let agents_path = agents_json_path()
+    if (try { Option.Some(std.path.parent(agents_path)?) } catch { _ => .None }) is .Some(ap) {
+        let _ = try { std.sys.Fs.make_dir_all(ap)? } catch { _ => () }
+    }
+    upsert_agent_entry(
+        agents_path,
+        fleet.agents.AgentDir { name: "pi", status_dir: PI_STATUS_DIR_CONFIG },
+        seed.view_of(),
+    )
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Registered pi in ${with_tilde(agents_path)}\n").view_of())? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out(b"\nfleet is now wired into pi. Start pi in a tmux pane to see it on the dashboard.\n")? } catch { _ => () }
+    let _ = try { std.sys.Stdio.write_out(b"(In an already-running pi session, run /reload to pick up the package.)\n")? } catch { _ => () }
+    0u8
+}
+
+pub fn run_uninstall_pi() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ext_link = pi_extension_link()
+    let remove_dirs: Vec<str> = []
+    if fleet_plugin_dir() is .Some(fdir) {
+        remove_dirs.push(std.path.join(std.path.join(fdir, "hooks"), "pi"))
+    }
+    if legacy_pi_package_dir(ext_link) is .Some(ldir) {
+        remove_dirs.push(ldir)
+    }
+
+    let settings_path = pi_settings_path()
+    if exists_follow(settings_path) {
+        if (try { Option.Some(std.sys.Fs.read_text(settings_path)?) } catch { _ => .None }) is .Some(raw) {
+            if fleet.json.parse(raw) is .Some(doc) {
+                if doc.get_view("packages") is .Some(pkgs) && pkgs.is_array() {
+                    let orig_len = pkgs.len()
+                    let kept: Vec<str> = []
+                    for i in 0u64..orig_len {
+                        if pkgs.at_view(i) is .Some(el) {
+                            let matched = false
+                            for d in remove_dirs {
+                                if pi_package_entry_matches(el, d, canonical_pi_pkg_source(d)) {
+                                    matched = true
+                                    break
+                                }
+                            }
+                            if !matched { kept.push(el.encode()) }
+                        }
+                    }
+                    if kept.len() != orig_len {
+                        let w = std.json.Writer.new()
+                        w.begin_array()
+                        for k in kept {
+                            let _ = try { w.raw(k)? } catch { _ => () }
+                        }
+                        w.end_array()
+                        if fleet.json.parse(w.finish()) is .Some(new_pkgs) {
+                            if fleet.json.update_object(doc, [("packages", new_pkgs)]) is .Some(updated) {
+                                let _ = try { std.sys.write_text(settings_path, pretty_json_str(updated.encode()))? } catch { _ => () }
+                                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Removed fleet package from ${with_tilde(settings_path)}\n").view_of())? } catch { _ => () }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if std.sys.Fs.exists(ext_link) ?? false {
+        let _ = try { std.sys.Fs.remove(ext_link)? } catch { _ => () }
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Removed legacy ${with_tilde(ext_link)}\n").view_of())? } catch { _ => () }
+    }
+
+    let agents_path = agents_json_path()
+    remove_agent_entry(agents_path, "pi")
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Unregistered pi from ${with_tilde(agents_path)}\n").view_of())? } catch { _ => () }
+    0u8
+}

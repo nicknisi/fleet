@@ -1,0 +1,17 @@
+namespace fleet.agents
+
+pub struct AgentRegistry {
+    pub dirs: Vec<AgentDir>,
+}
+
+pub fn AgentRegistry.load() -> AgentRegistry needs { std.sys.Env, std.sys.Fs } {
+    AgentRegistry { dirs: load_agent_dirs() }
+}
+
+pub fn AgentRegistry.status_dirs(r: AgentRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in r.dirs {
+        out.push(d.status_dir.clone())
+    }
+    out
+}

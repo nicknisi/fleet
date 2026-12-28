@@ -1,0 +1,7 @@
+{
+  "allow": [
+    "silent_catch",
+    "empty_catch_swallow",
+    "sleep_in_test"
+  ]
+}

@@ -1,0 +1,160 @@
+namespace fleet.cli
+
+@derive(Eq, Show)
+pub struct OpenPaneArgs {
+    pub pane_id: str,
+    pub socket_path: str,
+    pub terminal_bundle_id: str,
+}
+
+@derive(Eq, Show)
+pub struct PaneRef {
+    pub pane_id: str,
+    pub session_name: str,
+}
+
+priv const PANE_REF_FORMAT: str = "#{pane_id}\t#{session_name}"
+priv const OPEN_CLIENT_FORMAT: str = "#{client_activity}\t#{client_name}\t#{client_flags}"
+
+pub fn valid_pane(pane: str) -> bool {
+    is_prefixed_digits(pane, 0x25u8)
+}
+
+pub fn parse_open_args(args: [str]) -> Option<OpenPaneArgs> {
+    if args.is_empty() { return .None }
+    let pane_id = args[0u64]
+    if !valid_pane(pane_id) { return .None }
+    let socket_path = if args.len() > 1u64 { args[1u64].clone() } else { "-" }
+    let terminal_bundle_id = if args.len() > 2u64 { args[2u64].clone() } else { "-" }
+    .Some(OpenPaneArgs {
+        pane_id: pane_id.clone(),
+        socket_path,
+        terminal_bundle_id,
+    })
+}
+
+pub fn socket_args(socket_path: str) -> Vec<str> {
+    if socket_path != "-" && !socket_path.is_empty() {
+        ["-S", socket_path.clone()]
+    } else {
+        []
+    }
+}
+
+pub fn open_list_panes_args(socket_path: str) -> Vec<str> {
+    let args = socket_args(socket_path)
+    args.push("list-panes")
+    args.push("-a")
+    args.push("-F")
+    args.push(PANE_REF_FORMAT.clone())
+    args
+}
+
+pub fn open_list_clients_args(socket_path: str) -> Vec<str> {
+    let args = socket_args(socket_path)
+    args.push("list-clients")
+    args.push("-F")
+    args.push(OPEN_CLIENT_FORMAT.clone())
+    args
+}
+
+pub fn parse_pane_refs(stdout: str) -> Vec<PaneRef> {
+    let refs: Vec<PaneRef> = []
+    for line in stdout.split("\n") {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() >= 2u64 && valid_pane(parts[0u64]) && !parts[1u64].is_empty() {
+            refs.push(PaneRef {
+                pane_id: parts[0u64].clone(),
+                session_name: parts[1u64].clone(),
+            })
+        }
+    }
+    refs
+}
+
+pub fn pick_client(stdout: str) -> Option<str> {
+    let best_name: Option<str> = .None
+    let best_act: i64 = 0i64
+    for line in stdout.split("\n") {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 2u64 { continue }
+        let act = std.num.parse_i64(parts[0u64].trim()) catch { _ => continue }
+        let name = parts[1u64]
+        if name.is_empty() { continue }
+        let flags = if parts.len() >= 3u64 { parts[2u64] } else { "" }
+        if flags_has_control_mode(flags) { continue }
+        if best_name.is_none() || act > best_act {
+            best_act = act
+            best_name = .Some(name.clone())
+        }
+    }
+    best_name
+}
+
+pub fn activation_command(bundle_id: str) -> Option<Vec<str>> {
+    if bundle_id == "-" || bundle_id.is_empty() { return .None }
+    .Some(["open", "-b", bundle_id.clone()])
+}
+
+pub fn jump_args(socket_path: str, client: str, pane_id: str, session_name: str) -> Vec<str> {
+    let args = socket_args(socket_path)
+    let tail: [str; 13] = [
+        "switch-client",
+        "-c",
+        client.clone(),
+        "-t",
+        session_name.clone(),
+        ";",
+        "select-window",
+        "-t",
+        pane_id.clone(),
+        ";",
+        "select-pane",
+        "-t",
+        pane_id.clone(),
+    ]
+    for a in tail { args.push(a.clone()) }
+    args
+}
+
+pub fn run_notification_open(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(parsed) = parse_open_args(args) else {
+        std.sys.Stdio.eprintln("Usage: fleet notification-open <paneId> [socketPath] [terminalBundleId]")
+        return 1u8
+    }
+
+    let lp = open_list_panes_args(parsed.socket_path)
+    let panes = fleet.tmux.tmux(lp.view_of())
+    if panes.exit_code != 0i32 { return 0u8 }
+    let target_session: Option<str> = .None
+    for r in parse_pane_refs(panes.stdout) {
+        if r.pane_id == parsed.pane_id {
+            target_session = .Some(r.session_name.clone())
+            break
+        }
+    }
+    let .Some(session_name) = target_session else { return 0u8 }
+
+    let lc = open_list_clients_args(parsed.socket_path)
+    let clients = fleet.tmux.tmux(lc.view_of())
+    if clients.exit_code != 0i32 { return 0u8 }
+    let .Some(client) = pick_client(clients.stdout) else { return 0u8 }
+
+    if activation_command(parsed.terminal_bundle_id) is .Some(act) {
+        let cmd = std.sys.Command {
+            program: act[0u64].clone(),
+            args: [act[1u64].clone(), act[2u64].clone()],
+            cwd: "",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 0u64,
+        }
+        let _ = try { let _ = std.sys.Process.run_status(cmd)?; () } catch { _ => () }
+    }
+
+    let j = jump_args(parsed.socket_path, client, parsed.pane_id, session_name)
+    let _ = fleet.tmux.tmux(j.view_of())
+    0u8
+}

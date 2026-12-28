@@ -1,0 +1,33 @@
+namespace fleet.terminal
+
+test "split_mouse_events splits complete mouse batches and preserves mixed/incomplete" {
+    let batch = b"\x1b[<64;10;5M\x1b[<64;10;5M\x1b[<65;10;5M\x1b[<0;10;5m"
+    let parts = split_mouse_events(batch)
+    assert parts.len() == 4u64
+    assert std.text.from_utf8_slice(parts[0u64].view_of())? == "\x1b[<64;10;5M"
+    assert std.text.from_utf8_slice(parts[2u64].view_of())? == "\x1b[<65;10;5M"
+    assert std.text.from_utf8_slice(parts[3u64].view_of())? == "\x1b[<0;10;5m"
+
+    assert split_mouse_events(b"\x1b[<64;10;5Mtext").len() == 1u64
+    assert split_mouse_events(b"\x1b[<64;10;5M\x1b[<65;").len() == 1u64
+    assert split_mouse_events(b"plain keyboard input").len() == 1u64
+}
+
+test "parse_mouse_event parses press, release, wheel, move, and rejects non-mouse" {
+    assert parse_mouse_event(b"\x1b[<0;10;5M") == .Some(MouseEvent { button: .Left, x: 10u64, y: 5u64, kind: .Press })
+    assert parse_mouse_event(b"\x1b[<0;10;5m") == .Some(MouseEvent { button: .Left, x: 10u64, y: 5u64, kind: .Release })
+    assert parse_mouse_event(b"\x1b[<2;7;3M") == .Some(MouseEvent { button: .Right, x: 7u64, y: 3u64, kind: .Press })
+    assert parse_mouse_event(b"\x1b[<64;1;1M") == .Some(MouseEvent { button: .ScrollUp, x: 1u64, y: 1u64, kind: .Press })
+    assert parse_mouse_event(b"\x1b[<65;1;1M") == .Some(MouseEvent { button: .ScrollDown, x: 1u64, y: 1u64, kind: .Press })
+    assert parse_mouse_event(b"\x1b[<32;5;5M") == .Some(MouseEvent { button: .Left, x: 5u64, y: 5u64, kind: .Move })
+    assert parse_mouse_event(b"\x1b[<0;250;180M") == .Some(MouseEvent { button: .Left, x: 250u64, y: 180u64, kind: .Press })
+    assert parse_mouse_event(b"hello").is_none()
+    assert parse_mouse_event(b"\x1b[A").is_none()
+    assert parse_mouse_event(b"\x1b[<").is_none()
+}
+
+test "is_mouse_sequence detects SGR prefix" {
+    assert is_mouse_sequence(b"\x1b[<0;1;1M")
+    assert !is_mouse_sequence(b"\x1b[A")
+    assert !is_mouse_sequence(b"")
+}

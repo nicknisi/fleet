@@ -1,0 +1,241 @@
+namespace fleet.cli
+
+priv const EXPLAIN_FRAME_WIDTH: u64 = 58u64
+
+pub struct ExplainBlock {
+    pub session: str,
+    pub pane_id: str,
+    pub agent_type: str,
+    pub status_file: Option<str>,
+    pub final_status: fleet.state.AgentStatus,
+    pub decision: Option<fleet.state.StateDecision>,
+    pub snapshot: Option<Vec<str>>,
+    pub scrape_available: bool,
+}
+
+priv fn trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 0x20u8 {
+        end -= 1u64
+    }
+    if end == s.len() { s.clone() } else { s[0u64..end].clone() }
+}
+
+priv fn candidate_row(label: str, status: str, age: str, detail: str) -> str {
+    trim_end_spaces("    ${pad_right_chars(label, 10u64)}${pad_right_chars(status, 9u64)}${pad_right_chars(age, 8u64)}$detail")
+}
+
+priv fn render_snapshot(block: ExplainBlock) -> Vec<str> {
+    let header = "  snapshot — bottom lines the scraper evaluated (pane ${block.pane_id})"
+    let .Some(snap) = block.snapshot else {
+        return [header, "  scrape unavailable (capture-pane failed)"]
+    }
+    if !block.scrape_available {
+        return [header, "  scrape unavailable (capture-pane failed)"]
+    }
+    let border = fleet.terminal.repeat_char("─", EXPLAIN_FRAME_WIDTH)
+    let lines: Vec<str> = [header, "  ┌$border"]
+    for line in snap {
+        lines.push("  │ $line")
+    }
+    lines.push("  └$border")
+    lines
+}
+
+priv fn opt_status_str(s: Option<fleet.state.AgentStatus>) -> str {
+    match s {
+        .Some(st) => st.wire_name(),
+        .None => "none",
+    }
+}
+
+pub fn render_explain(block: ExplainBlock, show_snapshot: bool) -> str {
+    let display = fleet.state.status_display(block.final_status)
+    let lines: Vec<str> = [
+        "fleet explain — session '${block.session}'  (pane ${block.pane_id}, ${block.agent_type})",
+        "",
+        "  final   ${display.icon} ${display.label} (${block.final_status.wire_name()})",
+        "",
+    ]
+
+    let .Some(d) = block.decision else {
+        if !block.agent_type.is_empty() {
+            lines.push("  discovered agent (no hook) — state read from scrape/title/spinner, not fused")
+        } else {
+            lines.push("  shell (no agent hook) — nothing to fuse")
+        }
+        if show_snapshot {
+            lines.push("")
+            for sl in render_snapshot(block) { lines.push(sl.clone()) }
+        }
+        return std.text.join(lines, "\n")
+    }
+
+    lines.push("  ${pad_right_chars("candidates", 12u64)}${pad_right_chars("status", 9u64)}${pad_right_chars("age", 8u64)}detail")
+
+    let hook_age = fleet.state.format_age_delta(d.now - d.hook_ts)
+    lines.push(candidate_row("hook", opt_status_str(d.candidates.hook), hook_age, block.status_file ?? ""))
+
+    let event_age = match d.event_ts {
+        .Some(ets) => fleet.state.format_age_delta(d.now - ets),
+        .None => "—",
+    }
+    lines.push(candidate_row("event", opt_status_str(d.candidates.event), event_age, ""))
+
+    let scrape_status: str = if !block.scrape_available {
+        "unavailable"
+    } else if d.candidates.scrape is .Some(st) {
+        st.wire_name()
+    } else {
+        "none"
+    }
+    let scrape_detail: str = if !block.scrape_available {
+        ""
+    } else if d.candidates.scrape.is_none() {
+        "no rule matched  (DONE never comes from scrape)"
+    } else {
+        let rid = d.scrape_rule_id ?? "—"
+        "rule: $rid  (DONE never comes from scrape)"
+    }
+    lines.push(candidate_row("scrape", scrape_status, if block.scrape_available { "now" } else { "—" }, scrape_detail))
+
+    lines.push("")
+    lines.push("  decision")
+    lines.push("    winner            ${d.winner.wire_name()}")
+    lines.push("    reason            ${d.reason}")
+    let wt_text = if d.working_timeout_fired { "fired (stale BUSY → idle)" } else { "not fired" }
+    lines.push("    working-timeout   $wt_text")
+
+    if show_snapshot {
+        lines.push("")
+        for sl in render_snapshot(block) { lines.push(sl.clone()) }
+    } else {
+        lines.push("")
+        lines.push("  run with --show-snapshot to print the scraped buffer")
+    }
+
+    std.text.join(lines, "\n")
+}
+
+priv struct FoundHook {
+    status: fleet.state.HookStatus,
+    file: str,
+    dir: str,
+}
+
+priv fn find_hook_file(pane_id: str, status_dirs: [str]) -> Option<FoundHook> needs { std.sys.Fs } {
+    for dir in status_dirs {
+        let file = fleet.state.status_file_path(dir, pane_id)
+        if !(std.sys.Fs.exists(file) ?? false) { continue }
+        let content = try { std.sys.Fs.read_text(file)? } catch { _ => continue }
+        if fleet.state.parse_status_file(content) is .Some(st) && st.pane == pane_id {
+            return .Some(FoundHook { status: st, file, dir: dir.clone() })
+        }
+    }
+    .None
+}
+
+pub fn run_explain(
+    session: str,
+    states: [fleet.state.AgentState],
+    status_dirs: [str],
+    show_snapshot: bool,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let targets: Vec<fleet.state.AgentState> = []
+    for s in states {
+        if s.session == session { targets.push(s.clone()) }
+    }
+    if targets.is_empty() {
+        std.sys.Stdio.eprintln("No agents found in session '$session'")
+        return 1u8
+    }
+
+    let blocks: Vec<str> = []
+    for state in targets {
+        let agent_key = if state.agent_type.is_empty() { "claude" } else { state.agent_type }
+        let manifest = fleet.state.load_detection_manifest(agent_key)
+        let detail = fleet.state.scrape_pane_detailed(state.pane_id, manifest)
+        let snap: Option<Vec<str>> = if show_snapshot {
+            match detail {
+                .Some(d) => .Some(d.snapshot.clone()),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let scrape_avail = detail.is_some()
+        let .Some(hook) = find_hook_file(state.pane_id, status_dirs) else {
+            blocks.push(render_explain(
+                ExplainBlock {
+                    session: state.session.clone(),
+                    pane_id: state.pane_id.clone(),
+                    agent_type: state.agent_type.clone(),
+                    status_file: .None,
+                    final_status: state.status,
+                    decision: .None,
+                    snapshot: move snap,
+                    scrape_available: scrape_avail,
+                },
+                show_snapshot,
+            ))
+            continue
+        }
+
+        let events = fleet.state.read_last_events(fleet.state.events_file_path(hook.dir, state.pane_id), 12u64)
+        let event_status: Option<fleet.state.AgentStatus> = if !events.is_empty() {
+            fleet.state.derive_status_from_events(events.view_of())
+        } else {
+            .None
+        }
+        let event_ts: Option<i64> = if !events.is_empty() {
+            .Some(events[events.len() - 1u64].ts)
+        } else {
+            .None
+        }
+
+        let title_res: Option<fleet.state.DetectResult> = match state.pane_title {
+            .Some(pt) => .Some(fleet.state.detect_from_title(pt, manifest)),
+            .None => .None,
+        }
+        let scrape_res: Option<fleet.state.DetectResult> = match title_res {
+            .Some(tr) if tr.status.is_some() => .Some(tr),
+            _ => match detail {
+                .Some(d) => .Some(d.result),
+                .None => .None,
+            },
+        }
+        let scrape_status: Option<fleet.state.AgentStatus> = match scrape_res {
+            .Some(r) => r.status,
+            .None => .None,
+        }
+        let scrape_rule: Option<str> = match scrape_res {
+            .Some(r) => r.rule_id,
+            .None => .None,
+        }
+        let fused = fleet.state.fuse_state(fleet.state.FuseInput {
+            hook_state: hook.status.state,
+            hook_ts: hook.status.ts,
+            event_status,
+            event_ts,
+            scrape_status,
+            scrape_rule_id: scrape_rule,
+        })
+        blocks.push(render_explain(
+            ExplainBlock {
+                session: state.session.clone(),
+                pane_id: state.pane_id.clone(),
+                agent_type: state.agent_type.clone(),
+                status_file: .Some(hook.file),
+                final_status: fused.status,
+                decision: .Some(fused.decision),
+                snapshot: move snap,
+                scrape_available: scrape_avail,
+            },
+            show_snapshot,
+        ))
+    }
+
+    let out = "${std.text.join(blocks, "\n\n")}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())? } catch { _ => () }
+    0u8
+}

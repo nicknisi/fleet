@@ -1,0 +1,18 @@
+namespace fleet.tmux
+
+@derive(Copy, Eq, Show)
+pub struct ControlLatch {
+    pub dead: bool,
+}
+
+pub fn should_attempt_control(tmux_env: Option<str>, control_mode_env: Option<str>) -> bool {
+    if control_mode_env is .Some("0") { return false }
+    match tmux_env {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+pub fn flip_control_dead(mut latch: ControlLatch) {
+    latch.dead = true
+}

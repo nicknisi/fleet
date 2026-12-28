@@ -1,0 +1,11 @@
+namespace fleet.terminal
+
+test "TitleTracker deduplicates writes and clears only when set" {
+    let t = TitleTracker.new()
+    assert t.clear().is_none()
+    assert t.set("fleet") == .Some("\x1b]2;fleet\x07")
+    assert t.set("fleet").is_none()
+    assert t.set("fleet — 1 working") == .Some("\x1b]2;fleet — 1 working\x07")
+    assert t.clear() == .Some("\x1b]2;\x07")
+    assert t.clear().is_none()
+}

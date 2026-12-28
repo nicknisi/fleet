@@ -1,0 +1,47 @@
+namespace fleet.notify
+
+test "decide_notifications fires only on BUSY -> stop transitions and apply_suppression filters focused panes" {
+    let prev: Map<str, fleet.state.AgentStatus> = Map.new()
+    prev.insert("%1", .Busy)
+    prev.insert("%2", .Idle)
+    prev.insert("%3", .Busy)
+
+    let states: Vec<fleet.state.AgentState> = [
+        fleet.state.AgentState { pane_id: "%1", pane_num: 1u64, session: "a", window: "a", window_id: "@1", status: .Done, agent_type: "claude" },
+        fleet.state.AgentState { pane_id: "%2", pane_num: 2u64, session: "b", window: "b", window_id: "@2", status: .Done, agent_type: "claude" },
+        fleet.state.AgentState { pane_id: "%3", pane_num: 3u64, session: "c", window: "c", window_id: "@3", status: .Permit, agent_type: "codex" },
+    ]
+    let dec = decide_notifications(states.view_of(), prev)
+    assert dec.candidates.len() == 2u64
+    assert dec.candidates[0u64].pane_id == "%1" && dec.candidates[0u64].status == .Done
+    assert dec.candidates[1u64].pane_id == "%3" && dec.candidates[1u64].status == .Permit
+
+    // Suppress when watching dashboard pane
+    let focused: Set<str> = Set.new()
+    let _ = focused.insert("%99")
+    assert apply_suppression(dec.candidates.view_of(), focused, .Some("%99")).is_empty()
+
+    // Suppress individual focused pane
+    let f2: Set<str> = Set.new()
+    let _ = f2.insert("%1")
+    let kept = apply_suppression(dec.candidates.view_of(), f2, .Some("%99"))
+    assert kept.len() == 1u64 && kept[0u64].pane_id == "%3"
+}
+
+test "sanitize_notification_text, truncate_text, build_click_command, plan_darwin_delivery" {
+    assert sanitize_notification_text("\x1b[31mhello\x1b[0m   \x1b]2;title\x07world\n!") == "hello world !"
+    assert truncate_text("abcdef", 4u64) == "abc…"
+    assert truncate_text("abcd", 4u64) == "abcd"
+
+    let click = build_click_command("/usr/local/bin/fleet", "%1", "/tmp/a'b.sock", "com.apple.Terminal")
+    assert click.contains("'notification-open'")
+    assert click.contains("'%1'")
+
+    let with_helper = plan_darwin_delivery("t", "b", .Some("cmd"), "/Users/u", true)
+    assert with_helper.program == "/Users/u/Applications/FleetNotifier.app/Contents/MacOS/fleet-notifier"
+    assert with_helper.detached && with_helper.args.len() == 3u64
+
+    let fallback = plan_darwin_delivery("t", "hi \"there\"", .None, "/Users/u", false)
+    assert fallback.program == "osascript" && !fallback.detached
+    assert fallback.args[1u64].contains("\\\"there\\\"")
+}

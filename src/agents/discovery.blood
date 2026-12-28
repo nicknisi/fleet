@@ -1,0 +1,303 @@
+namespace fleet.agents
+
+@derive(Eq, Show)
+pub struct DiscoveredAgent {
+    pub pane_id: str,
+    pub agent_type: str,
+    pub working: bool,
+}
+
+pub struct DiscoveryOpts {
+    pub allowlist: Set<str>,
+    pub idle_secs: u64,
+    pub now: u64,
+    pub last_working: Map<str, u64>,
+}
+
+pub struct DiscoveryScan {
+    pub agents: Vec<DiscoveredAgent>,
+    pub last_working: Map<str, u64>,
+}
+
+pub struct PsTable {
+    pub comm_by_pid: Map<u64, str>,
+    pub ppid_by_pid: Map<u64, u64>,
+    pub foreground_pids: Set<u64>,
+}
+
+/// Braille range U+2800..=U+28FF matching WORKING_GLYPH_PATTERN.
+pub fn has_braille_glyph(s: str) -> bool {
+    for c in s.chars() {
+        if c >= 0x2800u32 && c <= 0x28ffu32 { return true }
+    }
+    false
+}
+
+/// Strip leading login-shell `-` and any directory prefix.
+pub fn normalize_comm(comm: str) -> str {
+    let c = comm.trim()
+    if c.starts_with("-") {
+        c = c[1u64..c.len()].clone()
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0u64..c.len() {
+        if c.byte(i) == 0x2fu8 {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        c[(idx + 1u64)..c.len()].clone()
+    } else {
+        c
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0du8
+}
+
+/// Parse `ps -eo pid=,ppid=,pgid=,tpgid=,comm=` (or legacy `pid=,ppid=,comm=`) lines.
+pub fn parse_ps_table(ps_table: [str]) -> PsTable {
+    let comm_by_pid: Map<u64, str> = Map.new()
+    let ppid_by_pid: Map<u64, u64> = Map.new()
+    let foreground_pids: Set<u64> = Set.new()
+    for line in ps_table {
+        let n = line.len()
+        let i: u64 = 0u64
+        while i < n && is_ascii_ws(line.byte(i)) { i += 1u64 }
+        let p1_start = i
+        while i < n && line.byte(i) >= 0x30u8 && line.byte(i) <= 0x39u8 { i += 1u64 }
+        if i == p1_start || i >= n || !is_ascii_ws(line.byte(i)) { continue }
+        let p1_end = i
+        while i < n && is_ascii_ws(line.byte(i)) { i += 1u64 }
+        let p2_start = i
+        while i < n && line.byte(i) >= 0x30u8 && line.byte(i) <= 0x39u8 { i += 1u64 }
+        if i == p2_start || i >= n || !is_ascii_ws(line.byte(i)) { continue }
+        let p2_end = i
+        while i < n && is_ascii_ws(line.byte(i)) { i += 1u64 }
+        if i >= n { continue }
+        let pid = std.num.parse_u64(line[p1_start..p1_end]) catch { _ => continue }
+        let ppid = std.num.parse_u64(line[p2_start..p2_end]) catch { _ => continue }
+
+        // Optionally parse pgid and tpgid (tpgid may be -1 when detached from tty).
+        let comm_start = i
+        let j = i
+        while j < n && line.byte(j) >= 0x30u8 && line.byte(j) <= 0x39u8 { j += 1u64 }
+        if j > i && j < n && is_ascii_ws(line.byte(j)) {
+            let pgid_end = j
+            while j < n && is_ascii_ws(line.byte(j)) { j += 1u64 }
+            let tpgid_start = j
+            if j < n && line.byte(j) == 0x2du8 { j += 1u64 }
+            let tpgid_digits_start = j
+            while j < n && line.byte(j) >= 0x30u8 && line.byte(j) <= 0x39u8 { j += 1u64 }
+            if j > tpgid_digits_start && j < n && is_ascii_ws(line.byte(j)) {
+                let tpgid_end = j
+                while j < n && is_ascii_ws(line.byte(j)) { j += 1u64 }
+                if j < n {
+                    let pgid = std.num.parse_u64(line[i..pgid_end]) catch { _ => 0u64 }
+                    let tpgid = std.num.parse_i64(line[tpgid_start..tpgid_end]) catch { _ => -1i64 }
+                    if pgid > 0u64 && pgid.to_i64() == tpgid {
+                        let _ = foreground_pids.insert(pid)
+                    }
+                    comm_start = j
+                }
+            }
+        }
+
+        let comm = normalize_comm(line[comm_start..n])
+        comm_by_pid.insert(pid, move comm)
+        ppid_by_pid.insert(pid, ppid)
+    }
+    PsTable {
+        comm_by_pid: move comm_by_pid,
+        ppid_by_pid: move ppid_by_pid,
+        foreground_pids: move foreground_pids,
+    }
+}
+
+/// Walk `start_pid` up its parent chain until hitting a known `pane_pid`.
+pub fn walk_to_pane(start_pid: u64, ppid_by_pid: Map<u64, u64>, pane_pids: Map<u64, str>) -> Option<str> {
+    let check_pid = start_pid
+    let visited: Set<u64> = Set.new()
+    while check_pid > 1u64 && !visited.contains(check_pid) {
+        let _ = visited.insert(check_pid)
+        if pane_pids.get_view(check_pid) is .Some(pane_id) {
+            return .Some(pane_id.to_owned())
+        }
+        let .Some(ppid) = ppid_by_pid.lookup(check_pid) else { break }
+        if ppid <= 1u64 { break }
+        check_pid = ppid
+    }
+    .None
+}
+
+pub fn discover_agents(
+    ps_table: [str],
+    pane_pids: Map<u64, str>,
+    captures: Map<str, str>,
+    opts: DiscoveryOpts,
+) -> DiscoveryScan {
+    let agents: Vec<DiscoveredAgent> = []
+    let next_last_working: Map<str, u64> = Map.new()
+
+    if opts.allowlist.len() == 0u64 || pane_pids.len() == 0u64 {
+        return DiscoveryScan { agents: move agents, last_working: move next_last_working }
+    }
+
+    let table = parse_ps_table(ps_table)
+    let agent_by_pane: Map<str, str> = Map.new()
+
+    table.comm_by_pid.for_each { pid, comm =>
+        if opts.allowlist.contains(comm) {
+            // Background and headless agy workers do not own the pane's input.
+            let owns_input = comm != "agy" || table.foreground_pids.contains(pid)
+            if owns_input {
+                if walk_to_pane(pid, table.ppid_by_pid, pane_pids) is .Some(pane_id) {
+                    if !agent_by_pane.contains(pane_id) {
+                        agent_by_pane.insert(move pane_id, comm.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    agent_by_pane.for_each { pane_id, agent_type =>
+        let uses_screen_glyph = agent_type != "codex" && agent_type != "agy"
+        let cap_text: str = match captures.get_view(pane_id) {
+            .Some(t) => t.to_owned(),
+            .None => "",
+        }
+        let glyph = uses_screen_glyph && has_braille_glyph(cap_text)
+        if glyph {
+            next_last_working.insert(pane_id.clone(), opts.now)
+            agents.push(DiscoveredAgent {
+                pane_id: pane_id.clone(),
+                agent_type: agent_type.clone(),
+                working: true,
+            })
+        } else {
+            let last: Option<u64> = if uses_screen_glyph { opts.last_working.lookup(pane_id) } else { .None }
+            let working = match last {
+                .Some(ts) => {
+                    next_last_working.insert(pane_id.clone(), ts)
+                    opts.now >= ts && (opts.now - ts) < opts.idle_secs
+                }
+                .None => false,
+            }
+            agents.push(DiscoveredAgent {
+                pane_id: pane_id.clone(),
+                agent_type: agent_type.clone(),
+                working,
+            })
+        }
+    }
+
+    DiscoveryScan { agents: move agents, last_working: move next_last_working }
+}
+
+pub struct DiscoveryConfig {
+    pub enabled: bool,
+    pub allowlist: Set<str>,
+    pub idle_secs: u64,
+}
+
+pub const DEFAULT_IDLE_SECS: u64 = 3u64
+pub const DISCOVERY_LINES: u64 = 15u64
+
+pub fn default_allowlist() -> Set<str> {
+    let s: Set<str> = Set.new()
+    let names: [str; 10] = ["claude", "codex", "pi", "aider", "cursor", "opencode", "gemini", "agy", "amp", "droid"]
+    for n in names {
+        let _ = s.insert(n.clone())
+    }
+    s
+}
+
+pub fn parse_discovery_config(
+    discover: Option<str>,
+    agents: Option<str>,
+    idle_secs_raw: Option<str>,
+) -> DiscoveryConfig {
+    let enabled = match discover {
+        .Some(v) => v.trim() != "off",
+        .None => true,
+    }
+    let allowlist = match agents {
+        .Some(v) if !v.is_empty() => {
+            let set: Set<str> = Set.new()
+            for item in v.split(",") {
+                let norm = normalize_comm(item)
+                if !norm.is_empty() {
+                    let _ = set.insert(move norm)
+                }
+            }
+            set
+        }
+        _ => default_allowlist(),
+    }
+    let idle_secs = match idle_secs_raw {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? DEFAULT_IDLE_SECS,
+        .None => DEFAULT_IDLE_SECS,
+    }
+    DiscoveryConfig { enabled, allowlist: move allowlist, idle_secs }
+}
+
+pub fn read_discovery_config() -> DiscoveryConfig needs { std.sys.Env, std.sys.Process } {
+    parse_discovery_config(
+        fleet.tmux.get_tmux_option("@fleet_discover"),
+        fleet.tmux.get_tmux_option("@fleet_discover_agents"),
+        fleet.tmux.get_tmux_option("@fleet_discover_idle_secs"),
+    )
+}
+
+pub fn read_ps_table() -> Vec<str> needs { std.sys.Process } {
+    let specs: [str; 2] = ["pid=,ppid=,pgid=,tpgid=,comm=", "pid=,ppid=,comm="]
+    for spec in specs {
+        let cmd = std.sys.Command {
+            program: "ps",
+            args: ["-eo", spec.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Null,
+            timeout_ns: 0u64,
+        }
+        let out = try { std.sys.Process.run_status(cmd)? } catch { _ => continue }
+        if out.status is .Code { code } && code == 0u8 {
+            return out.stdout.split("\n")
+        }
+    }
+    []
+}
+
+pub fn scan_discovered(
+    captures: Map<str, Vec<str>>,
+    pane_pids: Map<u64, str>,
+    ps_table: [str],
+    last_working: Map<str, u64>,
+    now: u64,
+    cfg: DiscoveryConfig,
+) -> DiscoveryScan {
+    if !cfg.enabled {
+        return DiscoveryScan { agents: [], last_working: Map.new() }
+    }
+    let capture_strings: Map<str, str> = Map.new()
+    captures.for_each { pane_id, lines =>
+        let start = if lines.len() > DISCOVERY_LINES { lines.len() - DISCOVERY_LINES } else { 0u64 }
+        let tail: Vec<str> = []
+        for i in start..lines.len() {
+            tail.push(lines[i].clone())
+        }
+        capture_strings.insert(pane_id.clone(), std.text.join(tail, "\n"))
+    }
+    discover_agents(
+        ps_table,
+        pane_pids,
+        capture_strings,
+        DiscoveryOpts {
+            allowlist: cfg.allowlist.clone(),
+            idle_secs: cfg.idle_secs,
+            now,
+            last_working: last_working.clone(),
+        },
+    )
+}

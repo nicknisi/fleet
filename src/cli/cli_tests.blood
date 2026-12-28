@@ -1,0 +1,94 @@
+namespace fleet.cli
+
+test "schema outcome classification and exit codes" {
+    assert classify_outcome(true, 2u64, false, 2u64) == .Ok
+    assert classify_outcome(true, 0u64, false, 0u64) == .NoAgents
+    assert classify_outcome(true, 2u64, true, 0u64) == .NoMatch
+    assert classify_outcome(false, 0u64, false, 0u64) == .TmuxUnavailable
+    assert classify_outcome(false, 1u64, false, 1u64) == .StaleData
+
+    assert outcome_exit_code(.Ok) == EXIT_OK
+    assert outcome_exit_code(.NoMatch) == EXIT_NO_MATCH
+    assert outcome_exit_code(.Ambiguous) == EXIT_AMBIGUOUS
+    assert outcome_exit_code(.TmuxUnavailable) == EXIT_TMUX_UNAVAILABLE
+}
+
+test "format_status_line_at renders sidebar chip, attention chips, and clear chip" {
+    let empty = format_status_line_at([], .Some(DEFAULT_CHIP_SEPARATOR), 100i64)
+    assert empty == "#[range=user|__sidebar__]#[fg=cyan] ☰ #[norange]"
+
+    let states: Vec<fleet.state.AgentState> = [
+        fleet.state.AgentState { pane_id: "%2", pane_num: 2u64, session: "api", window: "build", window_id: "@2", status: .Done, ts: 90i64, agent_type: "claude" },
+        fleet.state.AgentState { pane_id: "%1", pane_num: 1u64, session: "web", window: "web", window_id: "@1", status: .Permit, ts: 98i64, agent_type: "codex" },
+        fleet.state.AgentState { pane_id: "%3", pane_num: 3u64, session: "bg", window: "bg", window_id: "@3", status: .Busy, ts: 99i64, agent_type: "claude" },
+    ]
+    let bar = format_status_line_at(states.view_of(), .Some("│"), 100i64)
+    assert bar.starts_with("#[range=user|__sidebar__]#[fg=cyan] ☰ #[norange]#[range=user|%1]")
+    assert bar.contains("build")
+    assert !bar.contains("%3")
+    assert bar.contains("#[range=user|__ack_all__]#[fg=brightblack]✕ clear#[norange]")
+}
+
+test "run_status_json, run_list, and run_capture_with handle envelopes and errors" {
+    let states: Vec<fleet.state.AgentState> = [
+        fleet.state.AgentState { pane_id: "%1", pane_num: 1u64, session: "api", window: "main", window_id: "@1", status: .Done, ts: 100i64, agent_type: "claude" },
+        fleet.state.AgentState { pane_id: "%2", pane_num: 2u64, session: "api", window: "sh", window_id: "@2", status: .Shell, ts: 100i64, agent_type: "" },
+    ]
+    let r1 = run_status_json(["--json", "%1"], states.view_of(), true, 1000i64)
+    assert r1.code == EXIT_OK && r1.stdout.contains("\"outcome\":\"ok\"") && r1.stdout.contains("\"count\":1")
+
+    let r2 = run_status_json(["--json", "%99"], states.view_of(), true, 1000i64)
+    assert r2.code == EXIT_NO_MATCH && r2.stdout.contains("\"outcome\":\"no_match\"")
+
+    let lr = run_list(["--json"], states.view_of(), true, 1000i64)
+    assert lr.code == EXIT_OK && lr.stdout.contains("\"count\":1")
+
+    let sels: Vec<fleet.state.Selectable> = [
+        fleet.state.Selectable { pane_id: "%1", window_id: "@1", session: "api", window: "main" },
+    ]
+    let (co, ce, cc) = run_capture_with(
+        parse_capture_args(["--pane", "%1", "--json"]),
+        sels.view_of(),
+        true,
+        1000i64,
+        { _, _ => ["hello", "world"] },
+    )
+    assert cc == EXIT_OK && ce.is_empty() && co.contains("\"hello\"")
+}
+
+test "parse_wait_args, parse_wait_state, sidebar_clients, notification_open planners" {
+    let pw = parse_wait_args(["%1", "api", "--state", "ready", "--state", "waiting", "--any", "--timeout", "5"])
+    assert pw.selectors.len() == 2u64 && pw.state_args.len() == 2u64 && pw.any && pw.timeout_arg == .Some("5")
+    assert parse_wait_state("ready") == .Some(.Done)
+    assert parse_wait_state("WAITING") == .Some(.Permit)
+    assert parse_wait_state("bogus").is_none()
+
+    let clients = sidebar_clients("123\t/dev/ttys001\t%1\t@1\tattached,focused\t0\n456\t/dev/ttys002\t%2\t@2\tattached,control-mode\t0\n")
+    assert clients.len() == 1u64 && clients[0u64].pid == "123" && !clients[0u64].zoomed
+
+    let oa = parse_open_args(["%7", "/tmp/s.sock", "com.mitchellh.ghostty"])
+    assert oa == .Some(OpenPaneArgs { pane_id: "%7", socket_path: "/tmp/s.sock", terminal_bundle_id: "com.mitchellh.ghostty" })
+    assert parse_open_args(["bad"]).is_none()
+    assert pick_client("10\tc1\tattached\n20\tc2\tattached,control-mode\n15\tc3\tattached\n") == .Some("c3")
+}
+
+test "stable_keg_path and codex config.toml helpers" {
+    assert stable_keg_path("/opt/homebrew/Cellar/fleet/0.32.1") == .Some("/opt/homebrew/opt/fleet")
+    assert stable_keg_path("/Users/nick/Developer/fleet").is_none()
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/codex")?
+        ensure_codex_features("/codex/config.toml")
+        let t1 = std.sys.Fs.read_text("/codex/config.toml")?
+        assert t1.contains("[features]") && t1.contains("hooks = true")
+
+        add_codex_hooks("/codex/hooks.json", "/s/codex-hook.sh")?
+        let h1 = std.sys.Fs.read_text("/codex/hooks.json")?
+        assert h1.contains("PreToolUse") && h1.contains("Stop") && h1.contains("codex-hook.sh")
+
+        remove_codex_hooks("/codex/hooks.json")?
+        remove_codex_features("/codex/config.toml", "/codex/hooks.json")
+        let t2 = std.sys.Fs.read_text("/codex/config.toml")?
+        assert !t2.contains("hooks = true")
+    }
+}

@@ -1,0 +1,95 @@
+namespace fleet.tmux
+
+test "parse_panes_output parses all 14 fields and rejoins tab-containing titles" {
+    let row = "%3\twork\teditor\t@5\t2\t/tmp/proj\t4200\t1\t1\t2\t10\t0\t999\tmy\ttab\ttitle\n"
+    let panes = parse_panes_output(row)
+    assert panes.len() == 1u64
+    let p = panes[0u64]
+    assert p.pane_id == "%3"
+    assert p.pane_num == 3u64
+    assert p.session_name == "work"
+    assert p.window_name == "editor"
+    assert p.window_id == "@5"
+    assert p.window_index == 2u64
+    assert p.current_path == "/tmp/proj"
+    assert p.pane_pid == 4200u64
+    assert p.tmux_pid == .Some(999u64)
+    assert p.focused
+    assert p.pane_left == 10u64
+    assert p.pane_top == 0u64
+    assert p.pane_title == "my\ttab\ttitle"
+}
+
+test "process_capture_output trims trailing whitespace, blank lines, and caps max_lines" {
+    let out = process_capture_output("a   \nb\t\nc\n\n  \n", 2u64)
+    assert out.len() == 2u64
+    assert out[0u64] == "b"
+    assert out[1u64] == "c"
+}
+
+test "process_capture_aligned keeps caret visible and tracks dropped_top" {
+    let aligned = process_capture_aligned("r0\nr1\nr2\nr3\nr4\n\n\n", 3u64, .Some(1u64))
+    assert aligned.dropped_top == 1u64
+    assert aligned.lines.len() == 3u64
+    assert aligned.lines[0u64] == "r1"
+    assert aligned.lines[2u64] == "r3"
+}
+
+test "parse_clients filters control-mode and respects focus_events" {
+    let rows = "100\tc1\t$1\t%1\tt1\tattached,focused\n200\tc2\t$1\t%2\tt2\tattached\n300\tc3\t$1\t%3\tt3\tattached,control-mode,focused\n"
+    let on = parse_clients(rows, true)
+    assert on.focused_panes.contains("%1")
+    assert !on.focused_panes.contains("%2")
+    assert !on.focused_panes.contains("%3")
+    assert on.active_pane_id == .Some("%2")
+
+    let off = parse_clients(rows, false)
+    assert off.focused_panes.contains("%1")
+    assert off.focused_panes.contains("%2")
+    assert !off.focused_panes.contains("%3")
+}
+
+test "ControlProtocol decodes split chunks, mismatched end tags, wakes, and exit" {
+    let proto = ControlProtocol.new()
+    let e1 = proto.feed("%begin 100 42 1\r\nline1\n%end 100 99 1\n")
+    assert e1.is_empty()
+    let e2 = proto.feed("line2\n%end 100 42 1\n%begin 100 43 0\nhook\n%end 100 43 0\n%window-pane-changed @1 %2\n%exit\n")
+    assert e2.len() == 4u64
+    assert e2[0u64] == ProtocolEvent.Block { tag: "42", body: "line1\n%end 100 99 1\nline2", is_error: false, is_client: true }
+    assert e2[1u64] == ProtocolEvent.Block { tag: "43", body: "hook", is_error: false, is_client: false }
+    assert e2[2u64] == ProtocolEvent.Wake { reason: "%window-pane-changed @1 %2" }
+    assert e2[3u64] == ProtocolEvent.Exit
+}
+
+test "control router and attach_args" {
+    assert should_attempt_control(.Some("/tmp/sock,1,0"), .None)
+    assert !should_attempt_control(.Some("/tmp/sock,1,0"), .Some("0"))
+    assert !should_attempt_control(.None, .None)
+
+    let latch = ControlLatch { dead: false }
+    flip_control_dead(mut latch)
+    assert latch.dead
+
+    let args = attach_args(.Some("/tmp/my.sock,123,0"))
+    assert args[0u64] == "-S"
+    assert args[1u64] == "/tmp/my.sock"
+    assert args[2u64] == "-u"
+    assert args[3u64] == "-C"
+
+    let env = child_env_without_tmux([("HOME", "/h"), ("TMUX", "/s,1,0"), ("PATH", "/bin")])
+    assert env.len() == 2u64
+    assert env[0u64] == "HOME=/h"
+    assert env[1u64] == "PATH=/bin"
+}
+
+test "parse_lsof_ports maps listening high ports to panes" {
+    let pane_pids: Map<u64, str> = Map.new()
+    pane_pids.insert(100u64, "%1")
+    let ppids: Map<u64, u64> = Map.new()
+    ppids.insert(100u64, 1u64)
+    ppids.insert(200u64, 100u64)
+    let ports = parse_lsof_ports("p200\nn*:3000\nn127.0.0.1:80\nn[::1]:5173\n", pane_pids, ppids)
+    assert ports.len() == 2u64
+    assert ports[0u64] == PanePort { pane_id: "%1", port: 3000u64 }
+    assert ports[1u64] == PanePort { pane_id: "%1", port: 5173u64 }
+}

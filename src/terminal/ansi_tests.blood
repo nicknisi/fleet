@@ -1,0 +1,64 @@
+namespace fleet.terminal
+
+test "osc_title wraps and strips control chars" {
+    assert osc_title("fleet — 2 working") == "\x1b]2;fleet — 2 working\x07"
+    assert osc_title("a\x1bb\x07c\nd") == "\x1b]2;abcd\x07"
+    assert osc_title("") == "\x1b]2;\x07"
+}
+
+test "strip_ansi removes SGR, 256-color, truecolor, private modes, OSC" {
+    assert strip_ansi("\x1b[31mred\x1b[0m plain") == "red plain"
+    assert strip_ansi("\x1b[38;5;196mred256\x1b[0m") == "red256"
+    assert strip_ansi("\x1b[38;2;255;0;0mtruecolor\x1b[0m") == "truecolor"
+    assert strip_ansi("plain text") == "plain text"
+    assert strip_ansi("") == ""
+    let res = strip_ansi("\x1b[31mred\x1b[0m")
+    assert res == "red" && res.len() == 3u64
+    let framed = "\x1b[?2026h\x1b[?25l\x1b[Hab\x1b[2 qc\x1b[?25h\x1b[?2026l"
+    assert strip_ansi(framed) == "abc"
+    assert visible_length(framed) == 3u64
+    assert truncate_ansi(framed, 3u64) == framed
+}
+
+test "visible_length counts ASCII, ANSI, emoji" {
+    assert visible_length("\x1b[31mred\x1b[0m plain") == 9u64
+    assert visible_length("\x1b[31m\x1b[0m") == 0u64
+    assert visible_length("🔒 lock") == 7u64
+    assert visible_length("😺") == 2u64
+    assert visible_length("hello") == 5u64
+    assert visible_length("\x1b[32m🔒\x1b[0m lock") == 7u64
+}
+
+test "truncate_ansi preserves SGR and respects wide chars" {
+    assert truncate_ansi("\x1b[31mred\x1b[0m plain", 5u64) == "\x1b[31mred\x1b[0m p"
+    assert truncate_ansi("hello", 0u64) == ""
+    assert truncate_ansi("hi", 10u64) == "hi"
+    assert truncate_ansi("\x1b[38;5;196mabcdef", 3u64) == "\x1b[38;5;196mabc"
+    assert truncate_ansi("\x1b[38;2;255;0;0mabcdef", 3u64) == "\x1b[38;2;255;0;0mabc"
+    assert truncate_ansi("\x1b[1m\x1b[31mbold-red\x1b[0m tail", 4u64) == "\x1b[1m\x1b[31mbold"
+    assert truncate_ansi("", 10u64) == ""
+    assert truncate_ansi("🔒ab", 3u64) == "🔒a"
+    assert truncate_ansi("🔒ab", 2u64) == "🔒"
+    assert truncate_ansi("🔒ab", 1u64) == ""
+    assert truncate_ansi("a🔒b", 2u64) == "a"
+    assert truncate_ansi("a🔒b", 3u64) == "a🔒"
+}
+
+test "pad_ansi pads by visible width" {
+    assert pad_ansi("abc", 5u64) == "abc  "
+    assert pad_ansi("\x1b[31mab\x1b[0m", 4u64) == "\x1b[31mab\x1b[0m  "
+    assert visible_length(pad_ansi("🤖 workos", 12u64)) == 12u64
+    assert visible_length(pad_ansi("workos", 12u64)) == 12u64
+    assert pad_ansi("abcdef", 4u64) == "abcdef"
+    assert pad_ansi("abcd", 4u64) == "abcd"
+}
+
+test "truncate_width appends ellipsis and handles wide chars" {
+    assert truncate_width("abc", 5u64) == "abc"
+    assert truncate_width("abcde", 5u64) == "abcde"
+    assert truncate_width("abcdef", 5u64) == "abcd…"
+    assert truncate_width("🤖 workspace", 8u64) == "🤖 work…"
+    assert truncate_width("a🔒b", 2u64) == "a…"
+    assert truncate_width("abc", 1u64) == ""
+    assert truncate_width("abc", 0u64) == ""
+}

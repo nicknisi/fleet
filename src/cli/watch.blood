@@ -1,0 +1,244 @@
+namespace fleet.cli
+
+pub const WATCH_INTERVAL_MS: u64 = 500u64
+
+pub fn select_watch_agents(states: [fleet.state.AgentState], selectors: [str]) -> Vec<fleet.state.AgentState> {
+    let agents: Vec<fleet.state.AgentState> = []
+    for s in states {
+        if is_agent(s) { agents.push(s.clone()) }
+    }
+    if selectors.is_empty() { return agents }
+    let seen: Set<str> = Set.new()
+    let out: Vec<fleet.state.AgentState> = []
+    for sel in selectors {
+        let (_, matched) = fleet.state.resolve_state_selector(sel, agents.view_of())
+        for m in move matched {
+            if !seen.contains(m.pane_id) {
+                let _ = seen.insert(m.pane_id.clone())
+                out.push(move m)
+            }
+        }
+    }
+    out
+}
+
+pub fn watch_snapshot_line(
+    agents: [fleet.state.AgentState],
+    group_agents: [fleet.state.AgentState],
+    selectors: [str],
+    tmux_ok: bool,
+    now_ms: i64,
+    total_agents: u64,
+) -> str {
+    let outcome = classify_outcome(tmux_ok, total_agents, !selectors.is_empty(), agents.len())
+    let sel: Option<str> = if selectors.is_empty() {
+        .None
+    } else {
+        let v: Vec<str> = []
+        for s in selectors { v.push(s.clone()) }
+        .Some(std.text.join(v, ","))
+    }
+    encode_envelope_json(agents, group_agents, outcome, sel, now_ms, .Some("snapshot"))
+}
+
+priv fn encode_change_line(
+    now_ms: i64,
+    pane: str,
+    session: str,
+    agent_type: str,
+    from_status: Option<str>,
+    to_status: Option<str>,
+    agent: Option<fleet.state.AgentState>,
+    sibling_count: u64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", SCHEMA_VERSION)
+    w.field_str("type", "change")
+    w.field_i64("queriedAt", now_ms)
+    w.field_str("pane", pane)
+    w.field_str("session", session)
+    w.field_str("agentType", agent_type)
+    match from_status {
+        .Some(f) => w.field_str("from", f),
+        .None => w.field_null("from"),
+    }
+    match to_status {
+        .Some(t) => w.field_str("to", t),
+        .None => w.field_null("to"),
+    }
+    match agent {
+        .Some(a) => {
+            w.key("agent")
+            write_agent_view_json(mut w, a, sibling_count)
+        }
+        .None => w.field_null("agent"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn diff_watch_states(
+    prev: Map<str, str>,
+    agents: [fleet.state.AgentState],
+    group_agents: [fleet.state.AgentState],
+    now_ms: i64,
+) -> (Vec<str>, Map<str, str>) {
+    let next: Map<str, str> = Map.new()
+    let lines: Vec<str> = []
+    let groups = fleet.state.compute_repo_groups(group_agents)
+    let live_panes: Set<str> = Set.new()
+
+    for a in agents {
+        let _ = live_panes.insert(a.pane_id.clone())
+        let cur = a.status.wire_name()
+        next.insert(a.pane_id.clone(), cur.clone())
+        let before: Option<str> = match prev.get_view(a.pane_id) {
+            .Some(b) => .Some(b.to_owned()),
+            .None => .None,
+        }
+        if before != .Some(cur.clone()) {
+            let sib = fleet.state.sibling_worktree_count(a, groups)
+            lines.push(encode_change_line(
+                now_ms,
+                a.pane_id,
+                a.session,
+                a.agent_type,
+                before,
+                .Some(cur),
+                .Some(a.clone()),
+                sib,
+            ))
+        }
+    }
+
+    prev.for_each { pane, status =>
+        if !live_panes.contains(pane) {
+            lines.push(encode_change_line(now_ms, pane, "", "", .Some(status.clone()), .None, .None, 0u64))
+        }
+    }
+
+    (move lines, move next)
+}
+
+priv fn emit_line(line: str) needs { std.sys.Stdio } {
+    let text = "$line\n"
+    let _ = try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text).view_of())? } catch { _ => () }
+}
+
+priv fn all_agents_of(states: [fleet.state.AgentState]) -> Vec<fleet.state.AgentState> {
+    let out: Vec<fleet.state.AgentState> = []
+    for s in states {
+        if is_agent(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn with_stale_watch_fallback(
+    move live: Vec<fleet.state.AgentState>,
+    tmux_ok: bool,
+) -> Vec<fleet.state.AgentState> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if tmux_ok { return live }
+    fleet.state.read_fresh_agent_snapshot(300i64) ?? live
+}
+
+pub fn run_watch_live(
+    selectors: [str],
+    mut eng: fleet.state.RefreshEngine,
+    dirs: [fleet.agents.AgentDir],
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let sigs: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        _ => .None
+    }
+
+    let warm = false
+    let initial_live = eng.full_refresh_states(dirs, true)
+    warm = eng.last_tmux_ok
+    let initial_states = with_stale_watch_fallback(move initial_live, eng.last_tmux_ok)
+    let initial_all = all_agents_of(initial_states.view_of())
+    let initial_sel = select_watch_agents(initial_states.view_of(), selectors)
+    let tmux_was_ok = eng.last_tmux_ok
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    emit_line(watch_snapshot_line(
+        initial_sel.view_of(),
+        initial_all.view_of(),
+        selectors,
+        tmux_was_ok,
+        now_ms,
+        initial_all.len(),
+    ))
+
+    let prev: Map<str, str> = Map.new()
+    for a in initial_sel {
+        prev.insert(a.pane_id.clone(), a.status.wire_name())
+    }
+
+    let stopped = false
+    while !stopped {
+        if sigs is .Some(w) {
+            let got = try { std.sys.Signals.wait(w, .Some(WATCH_INTERVAL_MS * 1_000_000u64))? } catch { _ => .None }
+            if got.is_some() {
+                stopped = true
+                break
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(WATCH_INTERVAL_MS.to_i64()))
+        }
+
+        let live = if warm { eng.refresh_states(dirs) } else { eng.full_refresh_states(dirs, true) }
+        warm = eng.last_tmux_ok
+        let tmux_ok = eng.last_tmux_ok
+        let states = with_stale_watch_fallback(move live, tmux_ok)
+        let all_ag = all_agents_of(states.view_of())
+        let agents = select_watch_agents(states.view_of(), selectors)
+        let tick_ms = std.sys.Clock.wall().ns / 1_000_000i64
+
+        if !tmux_ok {
+            if tmux_was_ok {
+                emit_line(watch_snapshot_line(
+                    agents.view_of(),
+                    all_ag.view_of(),
+                    selectors,
+                    false,
+                    tick_ms,
+                    all_ag.len(),
+                ))
+            }
+            tmux_was_ok = false
+            continue
+        }
+        if !tmux_was_ok {
+            emit_line(watch_snapshot_line(
+                agents.view_of(),
+                all_ag.view_of(),
+                selectors,
+                true,
+                tick_ms,
+                all_ag.len(),
+            ))
+            let rebuilt: Map<str, str> = Map.new()
+            for a in agents {
+                rebuilt.insert(a.pane_id.clone(), a.status.wire_name())
+            }
+            prev = move rebuilt
+            tmux_was_ok = true
+            continue
+        }
+
+        let (changes, next) = diff_watch_states(prev, agents.view_of(), all_ag.view_of(), tick_ms)
+        for line in changes {
+            emit_line(line)
+        }
+        prev = move next
+    }
+
+    match move sigs {
+        .Some(w) => {
+            let _ = try { std.sys.Signals.close(move w)? } catch { _ => () }
+        }
+        .None => (),
+    }
+    0u8
+}

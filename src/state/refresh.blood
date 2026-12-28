@@ -1,0 +1,754 @@
+namespace fleet.state
+
+priv const GIT_METADATA_REFRESH_MS: i64 = 10_000i64
+
+pub fn shorten_path_with_home(path: str, home: str) -> str {
+    if !home.is_empty() && path.starts_with(home) {
+        let tail = path[home.len()..path.len()]
+        "~$tail"
+    } else {
+        path.clone()
+    }
+}
+
+pub fn shorten_path(path: str) -> str needs { std.sys.Env } {
+    shorten_path_with_home(path, std.sys.Env.var("HOME") ?? "")
+}
+
+pub fn discovered_decision(
+    status: AgentStatus,
+    working_glyph: bool,
+    scrape_status: Option<AgentStatus>,
+    scrape_rule_id: Option<str>,
+    now: i64,
+) -> StateDecision {
+    let scrape_won = scrape_status == .Some(status)
+    let reason = if status == .Done {
+        "discovered agent transitioned from working to idle while unfocused"
+    } else if scrape_won {
+        "discovered from a live pane or title rule"
+    } else if working_glyph {
+        "discovered process showed a live working glyph"
+    } else {
+        "discovered process had no active prompt or working signal"
+    }
+    StateDecision {
+        final_status: status,
+        candidates: StateCandidates { hook: .None, event: .None, scrape: scrape_status },
+        hook_ts: 0i64,
+        event_ts: .None,
+        now,
+        winner: if scrape_won { .Scrape } else { .Default },
+        reason,
+        working_timeout_fired: false,
+        scrape_rule_id: scrape_rule_id.clone(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BgTaskEntry {
+    pub pane_pid: u64,
+    pub count: u64,
+}
+
+pub struct RefreshEngine {
+    pub git_cache: Map<str, Option<GitMetadata>>,
+    pub git_updated_at_ms: i64,
+    pub port_cache: Map<str, Vec<u64>>,
+    pub scrape_cache: Map<str, Option<AgentStatus>>,
+    pub scrape_rule_cache: Map<str, Option<str>>,
+    pub background_tasks_by_pane: Map<str, BgTaskEntry>,
+    pub scrape_cache_ts: i64,
+    pub discovery_cache: Map<str, fleet.agents.DiscoveredAgent>,
+    pub discovery_last_working: Map<str, u64>,
+    pub discovery_done: fleet.agents.DoneTracking,
+    pub last_tmux_ok: bool,
+    pub rename_cache: Map<str, str>,
+}
+
+pub fn RefreshEngine.new() -> RefreshEngine {
+    RefreshEngine {
+        git_cache: Map.new(),
+        git_updated_at_ms: 0i64,
+        port_cache: Map.new(),
+        scrape_cache: Map.new(),
+        scrape_rule_cache: Map.new(),
+        background_tasks_by_pane: Map.new(),
+        scrape_cache_ts: 0i64,
+        discovery_cache: Map.new(),
+        discovery_last_working: Map.new(),
+        discovery_done: fleet.agents.DoneTracking.new(),
+        last_tmux_ok: true,
+        rename_cache: Map.new(),
+    }
+}
+
+pub fn RefreshEngine.reload_renames(mut eng: RefreshEngine) needs { std.sys.Env, std.sys.Fs } {
+    eng.rename_cache = load_renames()
+}
+
+priv fn git_refresh_due(eng: RefreshEngine, paths: Set<str>, now_ms: i64) -> bool {
+    if eng.git_updated_at_ms == 0i64 || (now_ms - eng.git_updated_at_ms) >= GIT_METADATA_REFRESH_MS {
+        return true
+    }
+    if paths.len() != eng.git_cache.len() { return true }
+    for p in paths.items_view() {
+        if !eng.git_cache.contains(p) { return true }
+    }
+    false
+}
+
+priv fn pane_pid_map(panes: [fleet.tmux.PaneInfo]) -> Map<u64, str> {
+    let m: Map<u64, str> = Map.new()
+    for p in panes {
+        if p.pane_pid > 0u64 {
+            m.insert(p.pane_pid, p.pane_id.clone())
+        }
+    }
+    m
+}
+
+priv fn apply_slow_caches(
+    mut eng: RefreshEngine,
+    panes: [fleet.tmux.PaneInfo],
+    hook_statuses: [ResolvedHookStatus],
+    ps_table: [str],
+    ports: [fleet.tmux.PanePort],
+    capture_cache: Map<str, Vec<str>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pane_pids = pane_pid_map(panes)
+
+    let new_ports: Map<str, Vec<u64>> = Map.new()
+    for pp in ports {
+        let list: Vec<u64> = match new_ports.lookup(pp.pane_id) {
+            .Some(existing) => existing,
+            .None => [],
+        }
+        list.push(pp.port)
+        new_ports.insert(pp.pane_id.clone(), move list)
+    }
+    eng.port_cache = move new_ports
+
+    let pane_agent = resolve_pane_hooks(panes, hook_statuses)
+
+    let now_secs = (std.sys.Clock.wall().ns / 1_000_000_000i64)
+    let now_u64: u64 = if now_secs > 0i64 { now_secs.to_u64() } else { 0u64 }
+    let disc_cfg = fleet.agents.read_discovery_config()
+    let discovered = fleet.agents.scan_discovered(
+        capture_cache,
+        pane_pids,
+        ps_table,
+        eng.discovery_last_working,
+        now_u64,
+        disc_cfg,
+    )
+    let new_disc: Map<str, fleet.agents.DiscoveredAgent> = Map.new()
+    let live_disc: Set<str> = Set.new()
+    for a in move discovered.agents {
+        let _ = live_disc.insert(a.pane_id.clone())
+        new_disc.insert(a.pane_id.clone(), move a)
+    }
+    eng.discovery_cache = move new_disc
+    eng.discovery_last_working = move discovered.last_working
+
+    let new_scrape: Map<str, Option<AgentStatus>> = Map.new()
+    let new_rules: Map<str, Option<str>> = Map.new()
+    let new_bg: Map<str, BgTaskEntry> = Map.new()
+    for p in panes {
+        let .Some(lines) = capture_cache.get_view(p.pane_id) else {
+            new_scrape.insert(p.pane_id.clone(), .None)
+            new_rules.insert(p.pane_id.clone(), .None)
+            continue
+        }
+        let agent: str = match pane_agent.get_view(p.pane_id) {
+            .Some(h) => h.agent.clone(),
+            .None => match eng.discovery_cache.get_view(p.pane_id) {
+                .Some(d) => d.agent_type.clone(),
+                .None => "claude",
+            },
+        }
+        if agent == "agy" {
+            let count = antigravity_background_task_count(lines.view_of())
+            if count > 0u64 {
+                new_bg.insert(p.pane_id.clone(), BgTaskEntry { pane_pid: p.pane_pid, count })
+            }
+        }
+        let manifest = load_detection_manifest(agent)
+        let detected = detect_from_pane_content(lines.view_of(), manifest)
+        new_scrape.insert(p.pane_id.clone(), detected.status)
+        new_rules.insert(p.pane_id.clone(), detected.rule_id)
+    }
+    eng.scrape_cache = move new_scrape
+    eng.scrape_rule_cache = move new_rules
+    eng.background_tasks_by_pane = move new_bg
+    eng.scrape_cache_ts = std.sys.Clock.wall().ns / 1_000_000_000i64
+
+    fleet.agents.prune_done_tracking(mut eng.discovery_done, live_disc)
+}
+
+pub fn RefreshEngine.refresh_slow_caches(
+    mut eng: RefreshEngine,
+    panes: [fleet.tmux.PaneInfo],
+    hook_statuses: [ResolvedHookStatus],
+    include_details: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if include_details {
+        let paths: Set<str> = Set.new()
+        for p in panes {
+            let _ = paths.insert(p.current_path.clone())
+        }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        if git_refresh_due(eng, paths, now_ms) {
+            let new_git: Map<str, Option<GitMetadata>> = Map.new()
+            for path in paths.items_view() {
+                new_git.insert(path.clone(), read_git_metadata(path))
+            }
+            eng.git_cache = move new_git
+            eng.git_updated_at_ms = now_ms
+        }
+    }
+
+    let ps_table = fleet.agents.read_ps_table()
+    let ports: Vec<fleet.tmux.PanePort> = if include_details {
+        let parsed = fleet.agents.parse_ps_table(ps_table.view_of())
+        fleet.tmux.detect_ports(pane_pid_map(panes), parsed.ppid_by_pid)
+    } else {
+        []
+    }
+
+    let capture_cache: Map<str, Vec<str>> = Map.new()
+    for p in panes {
+        let lines = capture_pane_lines(p.pane_id)
+        if !lines.is_empty() {
+            capture_cache.insert(p.pane_id.clone(), move lines)
+        }
+    }
+
+    apply_slow_caches(mut eng, panes, hook_statuses, ps_table.view_of(), ports.view_of(), capture_cache)
+}
+
+pub fn RefreshEngine.refresh_slow_caches_with_captures(
+    mut eng: RefreshEngine,
+    panes: [fleet.tmux.PaneInfo],
+    hook_statuses: [ResolvedHookStatus],
+    capture_cache: Map<str, Vec<str>>,
+    include_details: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if include_details {
+        let paths: Set<str> = Set.new()
+        for p in panes {
+            let _ = paths.insert(p.current_path.clone())
+        }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        if git_refresh_due(eng, paths, now_ms) {
+            let new_git: Map<str, Option<GitMetadata>> = Map.new()
+            for path in paths.items_view() {
+                new_git.insert(path.clone(), read_git_metadata(path))
+            }
+            eng.git_cache = move new_git
+            eng.git_updated_at_ms = now_ms
+        }
+    }
+
+    let ps_table = fleet.agents.read_ps_table()
+    let ports: Vec<fleet.tmux.PanePort> = if include_details {
+        let parsed = fleet.agents.parse_ps_table(ps_table.view_of())
+        fleet.tmux.detect_ports(pane_pid_map(panes), parsed.ppid_by_pid)
+    } else {
+        []
+    }
+
+    apply_slow_caches(mut eng, panes, hook_statuses, ps_table.view_of(), ports.view_of(), capture_cache)
+}
+
+pub fn RefreshEngine.refresh_states_with(
+    mut eng: RefreshEngine,
+    panes_result: fleet.tmux.ListPanesResult,
+    hook_statuses: [ResolvedHookStatus],
+) -> Vec<AgentState> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    eng.last_tmux_ok = panes_result.ok
+    let hook_by_pane = resolve_pane_hooks(panes_result.panes.view_of(), hook_statuses)
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let home = std.sys.Env.var("HOME") ?? ""
+
+    let states: Vec<AgentState> = []
+
+    for pane in panes_result.panes {
+        let status: AgentStatus = .Shell
+        let tool: Option<str> = .None
+        let ts: i64 = now_secs
+        let agent_type: str = ""
+        let tracking: TrackingKind = .Shell
+        let decision: Option<StateDecision> = .None
+        let hook_name: Option<str> = .None
+
+        if hook_by_pane.get_view(pane.pane_id) is .Some(hook) {
+            let events_file = events_file_path(hook.status_dir, pane.pane_id)
+            let recent = read_last_events(events_file, 12u64)
+            let event_status: Option<AgentStatus> = if !recent.is_empty() {
+                derive_status_from_events(recent.view_of())
+            } else {
+                .None
+            }
+            let event_ts: Option<i64> = if !recent.is_empty() {
+                .Some(recent[recent.len() - 1u64].ts)
+            } else {
+                .None
+            }
+
+            tool = if hook.tool.is_empty() { .None } else { .Some(hook.tool.clone()) }
+            ts = hook.ts
+            agent_type = hook.agent.clone()
+            tracking = .Hook
+            hook_name = hook.name.clone()
+
+            let latest_ts = match event_ts {
+                .Some(ets) if ets > hook.ts => ets,
+                _ => hook.ts,
+            }
+            let scrape_fresh = latest_ts <= eng.scrape_cache_ts
+            let cached_scrape: Option<AgentStatus> = if scrape_fresh {
+                match eng.scrape_cache.lookup(pane.pane_id) {
+                    .Some(s) => s,
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let cached_rule: Option<str> = if scrape_fresh {
+                match eng.scrape_rule_cache.lookup(pane.pane_id) {
+                    .Some(r) => r,
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let manifest = load_detection_manifest(hook.agent)
+            let title_result = refine_title_with_screen(
+                hook.agent,
+                detect_from_title(pane.pane_title, manifest),
+                DetectResult { status: cached_scrape, rule_id: cached_rule.clone() },
+            )
+            let scrape_status: Option<AgentStatus> = match title_result.status {
+                .Some(t) => .Some(t),
+                .None => cached_scrape,
+            }
+            let scrape_rule_id = if title_result.status.is_some() {
+                title_result.rule_id
+            } else {
+                cached_rule
+            }
+
+            let fused = fuse_state_at(
+                FuseInput {
+                    hook_state: hook.state.clone(),
+                    hook_ts: hook.ts,
+                    event_status,
+                    event_ts,
+                    scrape_status,
+                    scrape_rule_id,
+                },
+                now_secs,
+            )
+            status = fused.status
+            decision = .Some(fused.decision)
+        } else if eng.discovery_cache.get_view(pane.pane_id) is .Some(disc) {
+            let manifest = load_detection_manifest(disc.agent_type)
+            let cached_scrape: Option<AgentStatus> = match eng.scrape_cache.lookup(pane.pane_id) {
+                .Some(s) => s,
+                .None => .None,
+            }
+            let cached_rule: Option<str> = match eng.scrape_rule_cache.lookup(pane.pane_id) {
+                .Some(r) => r,
+                .None => .None,
+            }
+            let title_result = refine_title_with_screen(
+                disc.agent_type,
+                detect_from_title(pane.pane_title, manifest),
+                DetectResult { status: cached_scrape, rule_id: cached_rule.clone() },
+            )
+            let scrape_status: Option<AgentStatus> = match title_result.status {
+                .Some(t) => .Some(t),
+                .None => cached_scrape,
+            }
+            let scrape_rule_id = if title_result.status.is_some() {
+                title_result.rule_id
+            } else {
+                cached_rule
+            }
+            status = fleet.agents.resolve_discovered_status(
+                pane.pane_id,
+                fleet.agents.DiscoveredSignals {
+                    glyph_working: disc.working,
+                    scrape: cached_scrape,
+                    title: title_result.status,
+                    focused: pane.focused,
+                },
+                mut eng.discovery_done,
+                now_secs,
+            )
+            decision = .Some(discovered_decision(status, disc.working, scrape_status, scrape_rule_id, now_secs))
+            agent_type = disc.agent_type.clone()
+            tracking = .Discovery
+        }
+
+        let git: Option<GitMetadata> = match eng.git_cache.lookup(pane.current_path) {
+            .Some(g) => g,
+            .None => .None,
+        }
+        let branch = branch_label(git)
+        let ports: Vec<u64> = match eng.port_cache.lookup(pane.pane_id) {
+            .Some(ps) => ps,
+            .None => [],
+        }
+        let agent_name: Option<str> = match hook_name {
+            .Some(n) => .Some(n),
+            .None => if agent_type == "pi" {
+                extract_pi_title_name(pane.pane_title, pane.current_path)
+            } else {
+                .None
+            },
+        }
+        let custom_name: Option<str> = match eng.rename_cache.get_view(pane.session_name) {
+            .Some(n) => .Some(n.to_owned()),
+            .None => .None,
+        }
+
+        let bg_count: Option<u64> = if agent_type == "agy" {
+            match eng.background_tasks_by_pane.lookup(pane.pane_id) {
+                .Some(entry) if entry.pane_pid == pane.pane_pid => .Some(entry.count),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+
+        states.push(AgentState {
+            background_task_count: bg_count,
+            pane_id: pane.pane_id.clone(),
+            pane_num: pane.pane_num,
+            pane_pid: .Some(pane.pane_pid),
+            session: pane.session_name.clone(),
+            window: pane.window_name.clone(),
+            window_id: pane.window_id.clone(),
+            pane_left: .Some(pane.pane_left),
+            pane_top: .Some(pane.pane_top),
+            claude_name: extract_claude_name(pane.pane_title),
+            agent_name,
+            custom_name,
+            status,
+            tool,
+            project: .Some(shorten_path_with_home(pane.current_path, home)),
+            branch,
+            git,
+            ports: move ports,
+            ts,
+            agent_type,
+            tracking: .Some(tracking),
+            pane_title: .Some(pane.pane_title.clone()),
+            decision,
+        })
+    }
+
+    states
+}
+
+pub fn RefreshEngine.refresh_states(mut eng: RefreshEngine, dirs: [fleet.agents.AgentDir]) -> Vec<AgentState>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let hook_statuses = read_all_status_dirs(dirs)
+    let panes_result = fleet.tmux.list_panes_result()
+    eng.refresh_states_with(panes_result, hook_statuses.view_of())
+}
+
+pub fn RefreshEngine.full_refresh_states(
+    mut eng: RefreshEngine,
+    dirs: [fleet.agents.AgentDir],
+    include_details: bool,
+) -> Vec<AgentState> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let panes_result = fleet.tmux.list_panes_result()
+    let hook_statuses = read_all_status_dirs(dirs)
+    eng.refresh_slow_caches(panes_result.panes.view_of(), hook_statuses.view_of(), include_details)
+    eng.refresh_states_with(panes_result, hook_statuses.view_of())
+}
+
+pub fn RefreshEngine.refresh_states_tui(
+    mut eng: RefreshEngine,
+    dirs: [fleet.agents.AgentDir],
+    mut client: fleet.tmux.TmuxControlClient,
+) -> Vec<AgentState>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { fleet.tmux.TmuxControlError }
+{
+    let panes_result = fleet.tmux.list_panes_result_via(mut client)?
+    let hook_statuses = read_all_status_dirs(dirs)
+    eng.refresh_states_with(panes_result, hook_statuses.view_of())
+}
+
+pub fn RefreshEngine.full_refresh_states_tui(
+    mut eng: RefreshEngine,
+    dirs: [fleet.agents.AgentDir],
+    mut client: fleet.tmux.TmuxControlClient,
+) -> Vec<AgentState>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { fleet.tmux.TmuxControlError }
+{
+    client.sync()?
+    let panes_result = fleet.tmux.list_panes_result_via(mut client)?
+    let hook_statuses = read_all_status_dirs(dirs)
+    let capture_cache: Map<str, Vec<str>> = Map.new()
+    for p in panes_result.panes {
+        let lines = capture_pane_lines_via(mut client, p.pane_id)?
+        if !lines.is_empty() {
+            capture_cache.insert(p.pane_id.clone(), move lines)
+        }
+    }
+    eng.refresh_slow_caches_with_captures(
+        panes_result.panes.view_of(),
+        hook_statuses.view_of(),
+        capture_cache,
+        true,
+    )
+    eng.refresh_states_with(panes_result, hook_statuses.view_of())
+}
+
+// --- Write-path helpers: verifyPaneState, acknowledgePane, refreshActionState ---
+
+priv struct WinningPaneHook {
+    hook: ResolvedHookStatus,
+    pane: fleet.tmux.PaneInfo,
+}
+
+priv fn winning_pane_hook(pane_id: str, dirs: [fleet.agents.AgentDir]) -> Option<WinningPaneHook>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let live = fleet.tmux.list_panes_result()
+    if !live.ok { return .None }
+    let found_pane: Option<fleet.tmux.PaneInfo> = .None
+    for c in live.panes {
+        if c.pane_id == pane_id {
+            found_pane = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(pane) = found_pane else { return .None }
+    let hooks: Vec<ResolvedHookStatus> = []
+    for d in dirs {
+        let path = status_file_path(d.status_dir, pane_id)
+        if (try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }) is .Some(content) {
+            if parse_status_file(content) is .Some(h) {
+                hooks.push(to_resolved_hook(h, d.name, d.status_dir))
+            }
+        }
+    }
+    let pane_slice: [fleet.tmux.PaneInfo; 1] = [pane.clone()]
+    let resolved = resolve_pane_hooks(pane_slice, hooks.view_of())
+    let .Some(hook) = resolved.lookup(pane_id) else { return .None }
+    .Some(WinningPaneHook { hook, pane })
+}
+
+pub fn RefreshEngine.verify_pane_state(
+    mut eng: RefreshEngine,
+    state: AgentState,
+    dirs: [fleet.agents.AgentDir],
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(selected) = winning_pane_hook(state.pane_id, dirs) else { return }
+    if selected.hook.agent != state.agent_type { return }
+    if state.pane_pid is .Some(pid) && selected.pane.pane_pid != pid { return }
+
+    let agent_key = if state.agent_type.is_empty() { "claude" } else { state.agent_type }
+    let .Some(scraped) = scrape_pane(state.pane_id, agent_key) else { return }
+
+    let .Some(latest) = winning_pane_hook(state.pane_id, dirs) else { return }
+    if latest.hook.status_dir != selected.hook.status_dir
+        || latest.hook.ts != selected.hook.ts
+        || latest.hook.state != selected.hook.state
+        || latest.pane.pane_pid != selected.pane.pane_pid
+        || latest.pane.tmux_pid != selected.pane.tmux_pid
+    {
+        return
+    }
+
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let current_status = fuse_state_at(
+        FuseInput {
+            hook_state: selected.hook.state.clone(),
+            hook_ts: selected.hook.ts,
+            event_status: .None,
+            event_ts: .None,
+            scrape_status: .None,
+            scrape_rule_id: .None,
+        },
+        now,
+    ).status
+    if scraped == current_status { return }
+
+    let tmux_pid = selected.pane.tmux_pid ?? 0u64
+    let new_hook_state = hook_state_for_status(scraped)
+    let file = status_file_path(selected.hook.status_dir, state.pane_id)
+    let content = try { std.sys.Fs.read_text(file)? } catch { _ => return }
+    let .Some(existing) = fleet.json.parse(content) else { return }
+    let .Some(parsed) = parse_status_file(content) else { return }
+    if parsed.pane != state.pane_id || !hook_belongs_to_pane(parsed.session, parsed.tmux_pid, selected.pane.session_name, selected.pane.tmux_pid) {
+        return
+    }
+    let existing_state = fleet.json.get_str(existing, "state") ?? ""
+    if scraped == .Idle && existing_state != "permit" && existing_state != "question" && existing_state != "waiting" {
+        return
+    }
+    let .Some(updated) = fleet.json.update_object(
+        existing,
+        [
+            ("state", std.json.Value.Str { value: new_hook_state }),
+            ("pane", std.json.Value.Str { value: state.pane_id.clone() }),
+            ("session", std.json.Value.Str { value: state.session.clone() }),
+            ("ts", std.json.Value.from_i64(now)),
+            ("tmux_pid", std.json.Value.from_u64(tmux_pid)),
+        ],
+    ) else { return }
+    let _ = try { write_file_atomic(file, "${updated.encode()}\n")? } catch { _ => return }
+    eng.scrape_cache.insert(state.pane_id.clone(), .Some(scraped))
+    eng.scrape_rule_cache.insert(state.pane_id.clone(), .None)
+}
+
+priv fn append_text_file(path: str, text: str) needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Append)? } catch { _ => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())? } catch { _ => () }
+}
+
+priv fn acknowledge_hook(pane_id: str, status_dir: str, pane: fleet.tmux.PaneInfo) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let status_file = status_file_path(status_dir, pane_id)
+    let content = try { std.sys.Fs.read_text(status_file)? } catch { _ => return }
+    let .Some(current) = fleet.json.parse(content) else { return }
+    if !current.is_object() { return }
+    let .Some(owner) = parse_status_file(content) else { return }
+    if !hook_belongs_to_pane(owner.session, owner.tmux_pid, pane.session_name, pane.tmux_pid) { return }
+    if fleet.json.get_str(current, "pane") != .Some(pane_id.clone()) { return }
+
+    let events_file = events_file_path(status_dir, pane_id)
+    let events_exist = std.sys.Fs.exists(events_file) ?? false
+    let recent = if events_exist { read_last_events(events_file, 12u64) } else { [] }
+    let plan = acknowledge_plan(current, recent.view_of(), now)
+
+    if plan.status is .Some(st) {
+        let _ = try { write_file_atomic(status_file, "${st.encode()}\n")? } catch { _ => () }
+    }
+    if plan.append_ack && events_exist {
+        append_text_file(events_file, "{\"event\":\"Acknowledged\",\"ts\":$now}\n")
+    }
+}
+
+pub fn acknowledge_pane(pane_id: str, status_dirs: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dirs: Vec<fleet.agents.AgentDir> = []
+    for sd in status_dirs {
+        dirs.push(fleet.agents.AgentDir { name: "", status_dir: sd.clone() })
+    }
+    if winning_pane_hook(pane_id, dirs.view_of()) is .Some(sel) {
+        acknowledge_hook(sel.hook.pane, sel.hook.status_dir, sel.pane)
+    }
+}
+
+pub fn acknowledge_all_ready(dirs: [fleet.agents.AgentDir]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let live = fleet.tmux.list_panes_result()
+    if !live.ok { return }
+    let pane_map: Map<str, fleet.tmux.PaneInfo> = Map.new()
+    for p in live.panes {
+        pane_map.insert(p.pane_id.clone(), p.clone())
+    }
+    let hooks = resolve_pane_hooks(live.panes.view_of(), read_all_status_dirs(dirs).view_of())
+    hooks.for_each { pane_id, hook =>
+        if pane_map.get_view(pane_id) is .Some(p) {
+            acknowledge_hook(hook.pane, hook.status_dir, p)
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct ActionVerifyError {
+    pub message: str,
+}
+
+pub fn RefreshEngine.refresh_action_state(
+    mut eng: RefreshEngine,
+    target: AgentState,
+    dirs: [fleet.agents.AgentDir],
+) -> AgentState
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { ActionVerifyError }
+{
+    let panes_result = fleet.tmux.list_panes_result()
+    if !panes_result.ok {
+        fail ActionVerifyError { message: "Cannot verify target: tmux unavailable" }
+    }
+    let hook_statuses = read_all_status_dirs(dirs)
+    let all_states = eng.refresh_states_with(panes_result, hook_statuses.view_of())
+    let found: Option<AgentState> = .None
+    for s in all_states {
+        if s.pane_id == target.pane_id {
+            found = .Some(s.clone())
+            break
+        }
+    }
+    let .Some(current) = found else {
+        fail ActionVerifyError { message: "Target ${target.pane_id} disappeared or changed" }
+    }
+    if current.pane_pid != target.pane_pid || current.agent_type != target.agent_type {
+        fail ActionVerifyError { message: "Target ${target.pane_id} disappeared or changed" }
+    }
+    if current.agent_type == "agy" {
+        let cur_cmd = try {
+            fleet.tmux.tmux_or_throw(
+                ["display-message", "-p", "-t", target.pane_id.clone(), "#{pane_current_command}"],
+                "Cannot verify Antigravity",
+            )?
+        } catch {
+            fleet.tmux.TmuxError { message } => fail ActionVerifyError { message }
+        }
+        if cur_cmd.trim() != "agy" {
+            fail ActionVerifyError { message: "Antigravity no longer owns the pane input" }
+        }
+    }
+
+    let raw_cap = try {
+        fleet.tmux.tmux_or_throw(["capture-pane", "-p", "-t", target.pane_id.clone()], "Cannot verify target screen")?
+    } catch {
+        fleet.tmux.TmuxError { message } => fail ActionVerifyError { message }
+    }
+    let lines = fleet.tmux.process_capture_output(raw_cap, 50u64)
+    let agent_key = if current.agent_type.is_empty() { "claude" } else { current.agent_type }
+    let manifest = load_detection_manifest(agent_key)
+    let screen = detect_from_pane_content(lines.view_of(), manifest)
+    let title = detect_from_title(current.pane_title ?? "", manifest)
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+
+    if current.decision is .Some(dec) && current.tracking == .Some(.Hook) {
+        let event_is_fresh = match dec.event_ts {
+            .Some(ets) => ets >= dec.hook_ts,
+            .None => false,
+        }
+        let hook_cand = dec.candidates.hook ?? .Idle
+        let scrape_status: Option<AgentStatus> = match screen.status {
+            .Some(s) => .Some(s),
+            .None => title.status,
+        }
+        let scrape_rule = if screen.status.is_some() { screen.rule_id } else { title.rule_id }
+        current.status = fuse_state_at(
+            FuseInput {
+                hook_state: hook_state_for_status(hook_cand),
+                hook_ts: dec.hook_ts,
+                event_status: if event_is_fresh { dec.candidates.event } else { .None },
+                event_ts: dec.event_ts,
+                scrape_status,
+                scrape_rule_id: scrape_rule,
+            },
+            now,
+        ).status
+    } else if screen.status is .Some(s) {
+        current.status = s
+    } else if title.status is .Some(t) {
+        current.status = t
+    }
+    current
+}

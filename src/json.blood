@@ -1,0 +1,88 @@
+namespace fleet.json
+
+pub fn parse(text: str) -> Option<std.json.Value> {
+    try { Option.Some(std.json.Value.parse(text)?) } catch { _ => .None }
+}
+
+pub fn is_object(v: std.json.Value) -> bool {
+    v.is_object()
+}
+
+pub fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_str()
+}
+
+pub fn get_i64(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    if f.as_i64() is .Some(n) {
+        .Some(n)
+    } else if f.as_f64() is .Some(fl) {
+        .Some(fl.to_i64())
+    } else {
+        .None
+    }
+}
+
+pub fn get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    if f.as_u64() is .Some(n) {
+        .Some(n)
+    } else if f.as_i64() is .Some(i) {
+        if i >= 0i64 { .Some(i.to_u64()) } else { .None }
+    } else if f.as_f64() is .Some(fl) {
+        if fl >= 0.0 { .Some(fl.to_u64()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+pub fn get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_f64()
+}
+
+pub fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_bool()
+}
+
+pub fn quote_str(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+/// Update or insert fields on a JSON object, preserving all other existing keys and order.
+pub fn update_object(obj: std.json.Value, updates: [(str, std.json.Value)]) -> Option<std.json.Value> {
+    let .Object { keys, values } = obj else { return .None }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let written: Set<str> = Set.new()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let replaced = false
+        for u in updates {
+            if u.0 == k {
+                w.key(k)
+                let _ = try { w.raw(u.1.encode())? } catch { _ => w.null() }
+                let _ = written.insert(k.clone())
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            w.key(k)
+            let _ = try { w.raw(values[i].encode())? } catch { _ => w.null() }
+        }
+    }
+    for u in updates {
+        if !written.contains(u.0) {
+            w.key(u.0)
+            let _ = try { w.raw(u.1.encode())? } catch { _ => w.null() }
+        }
+    }
+    w.end_object()
+    parse(w.finish())
+}
+

@@ -1,0 +1,214 @@
+namespace fleet.tui
+
+test "TuiApp urgency sorting, filtering, selection stability, and repo-group toggle" {
+    let app = TuiApp.new()
+    let s1 = fleet.state.AgentState {
+        pane_id: "%1", pane_num: 1u64, pane_pid: .Some(100u64), session: "b-sess", window: "main", window_id: "@1",
+        status: .Idle, agent_type: "claude",
+    }
+    let s2 = fleet.state.AgentState {
+        pane_id: "%2", pane_num: 2u64, pane_pid: .Some(200u64), session: "a-sess", window: "dev", window_id: "@2",
+        status: .Permit, agent_type: "codex",
+    }
+    let s3 = fleet.state.AgentState {
+        pane_id: "%3", pane_num: 3u64, pane_pid: .Some(300u64), session: "sh-sess", window: "zsh", window_id: "@3",
+        status: .Shell, agent_type: "",
+    }
+    app.update_states([s1.clone(), s2, s3])
+    let vis = app.visible_states()
+    assert vis.len() == 2u64
+    assert vis[0u64].pane_id == "%2" && vis[1u64].pane_id == "%1"
+    assert app.shell_count() == 1u64
+
+    app.move_down()
+    assert app.selected_state() == .Some(s1.clone())
+
+    app.set_filter("a-sess")
+    assert app.visible_states().len() == 1u64
+    app.clear_filter()
+    assert app.visible_states().len() == 2u64
+}
+
+test "AnswerInput stops at submit, skip, option digits, and preserves bracketed paste" {
+    let ai = AnswerInput.new("codex")
+    let p1 = ai.prefix(b"hello\rworld", .Editing)
+    assert std.text.from_utf8(p1)? == "hello\r"
+
+    let p2 = ai.prefix(b"\x1dextra", .Options)
+    assert p2.len() == 1u64 && p2[0u64] == 0x1du8
+
+    let p3 = ai.prefix(b"2rest", .Options)
+    assert std.text.from_utf8(p3)? == "2"
+
+    let p4 = ai.prefix(b"\x1b[200~a\rb\x1b[201~c", .Editing)
+    assert std.text.from_utf8(p4)? == "\x1b[200~a\rb\x1b[201~c"
+}
+
+test "question_kind recognizes Claude question/review and Codex queued/async forms" {
+    let claude_q = [
+        "Which option?",
+        "❯ 1. Yes",
+        "  2. Chat about this",
+        "Enter to select · ↑/↓ to navigate · Esc to cancel",
+    ]
+    assert question_kind("claude", claude_q) == .Some(.Form)
+
+    let claude_review = [
+        "Review your answers",
+        "● Pick one",
+        "→ Yes",
+        "❯ 1. Submit answers",
+        "  2. Cancel",
+    ]
+    assert question_kind("claude", claude_review) == .Some(.Form)
+
+    let codex_queued = [
+        "• Queued follow-up inputs",
+        "? 1 question · 10s",
+        "shift + ← to answer",
+        "› Ask Codex...",
+    ]
+    assert question_kind("codex", codex_queued) == .Some(.Queued)
+
+    let codex_async = [
+        "Question 1/1",
+        "  enter submit  ^] skip  shift+→ main prompt",
+    ]
+    assert question_kind("codex", codex_async) == .Some(.Form)
+
+    // OpenCode answers only while its native question controls are live
+    let oc_footer = "  ┃ ⇆ tab  enter confirm  esc close"
+    assert question_kind("opencode", ["  ┃ Questions", oc_footer.clone(), "  ┃", ""]) == .Some(.Form)
+    assert question_kind("opencode", [oc_footer, "  ┃ Send a message"]).is_none()
+    assert question_kind("opencode", ["  ┃ enter confirm  esc dismiss"]).is_none()
+    assert supports_question_answer("opencode")
+    let oc_q = fleet.state.AgentState {
+        pane_id: "%1", pane_num: 1u64, session: "s", window: "w", window_id: "@1",
+        status: .Question, agent_type: "opencode",
+    }
+    assert answers_question_in_place(oc_q)
+    assert preview_actions(oc_q, fleet.terminal.ColorConfig.default_dark(false)).contains("[s] answer")
+}
+
+test "split_glyph, render_at, and input_batch_guard" {
+    let a = fleet.state.AgentState {
+        pane_id: "%1", pane_num: 1u64, session: "s", window: "w", window_id: "@1",
+        pane_left: .Some(0u64), pane_top: .Some(0u64), status: .Busy, agent_type: "claude",
+    }
+    let b = fleet.state.AgentState {
+        pane_id: "%2", pane_num: 2u64, session: "s", window: "w", window_id: "@1",
+        pane_left: .Some(80u64), pane_top: .Some(0u64), status: .Idle, agent_type: "codex",
+    }
+    assert split_glyph(a, [a.clone(), b.clone()]) == "◧"
+    assert split_glyph(b, [a.clone(), b.clone()]) == "◨"
+
+    let app = TuiApp.new()
+    app.update_states([a.clone(), b.clone()])
+    let c = fleet.terminal.ColorConfig.default_dark(false)
+    let frame = render_at(app, fleet.terminal.TerminalSize { rows: 20u64, cols: 80u64 }, 100i64, c)
+    assert frame.contains("fleet") && frame.contains("2 agents")
+
+    // Narrow sidebar uses card layout
+    let card_frame = render_at(app, fleet.terminal.TerminalSize { rows: 20u64, cols: 34u64 }, 100i64, c)
+    assert card_frame.contains("? help") && card_frame.contains("◧")
+
+    // Ctrl-C quits immediately even with actionError
+    app.action_error = .Some("oops")
+    assert input_batch_guard(mut app, b"\x03")
+    assert app.should_quit
+}
+
+test "coalesced keys entering passthrough stop batch before trailing shortcut keys" {
+    let a = fleet.state.AgentState {
+        pane_id: "%1", pane_num: 1u64, pane_pid: .Some(100u64), session: "agent", window: "w", window_id: "@1",
+        status: .Idle, agent_type: "codex",
+    }
+    let app = TuiApp.new()
+    app.update_states([a])
+    let keys = fleet.terminal.parse_key_events(b"ixy")
+    assert keys.len() == 3u64
+    let dispatched: u64 = 0u64
+    for k in keys {
+        let was_live = app.is_live()
+        dispatched += 1u64
+        if k is .Char { ch } && ch == "i" {
+            app.enter_passthrough()
+        } else if k is .Char { ch } && ch == "x" {
+            app.enter_kill_confirm()
+        } else if k is .Char { ch } && ch == "q" {
+            app.should_quit = true
+        }
+        if !was_live && app.is_live() { break }
+    }
+    assert dispatched == 1u64
+    assert app.mode == .Passthrough
+    assert !app.should_quit
+}
+
+test "Codex answer mode survives brief redraws, enforces bounded deadline, and rejects stale epochs" {
+    let codex = fleet.state.AgentState {
+        pane_id: "%1", pane_num: 1u64, pane_pid: .Some(100u64), session: "agent", window: "w", window_id: "@1",
+        status: .Question, agent_type: "codex",
+    }
+    let form = ["Question 1/1", "  enter submit  ^] skip  shift+→ main prompt"]
+    let app = TuiApp.new()
+    app.update_states([codex.clone()])
+    app.enter_answer(.Some(codex.clone()), false, 500i64)
+    assert app.mode == .Answer
+
+    // Brief unrecognized redraw keeps ANSWER and stamps answer_redraw_at_ms
+    refresh_answer(mut app, [], 1000i64)
+    assert app.mode == .Answer && app.answer_redraw_at_ms == .Some(1000i64)
+    refresh_answer(mut app, ["partial question"], 1800i64)
+    assert app.mode == .Answer && app.answer_redraw_at_ms == .Some(1000i64)
+
+    // Form returning clears redraw deadline
+    refresh_answer(mut app, form, 1900i64)
+    assert app.mode == .Answer && app.answer_redraw_at_ms.is_none()
+
+    // Stale epoch capture cannot start redraw or exit ANSWER
+    let old_epoch = app.answer_epoch
+    app.answer_epoch += 1u64
+    refresh_answer_epoch(mut app, [], 2500i64, old_epoch)
+    assert app.mode == .Answer && app.answer_redraw_at_ms.is_none()
+
+    // Bounded 1000ms redraw deadline exits ANSWER and stays terminal
+    refresh_answer(mut app, [], 3000i64)
+    assert app.mode == .Answer
+    refresh_answer(mut app, ["Press Enter to confirm or Esc to cancel"], 4001i64)
+    assert app.mode == .Dashboard
+    refresh_answer(mut app, form, 4010i64)
+    assert app.mode == .Dashboard
+}
+
+test "render disables autowrap during frame and narrow live titles keep mode tag and background tasks" {
+    let agy = fleet.state.AgentState {
+        background_task_count: .Some(1u64),
+        pane_id: "%1", pane_num: 1u64, session: "長い会話の名前長い会話の名前長い会話の名前",
+        window: "agy", window_id: "@1", status: .Idle, agent_type: "agy",
+    }
+    let c = fleet.terminal.ColorConfig.default_dark(false)
+    assert agent_row_label(agy, true).starts_with("[⧖1] ")
+
+    let narrow_live = render_preview_with_cursor(agy, 28u64, 6u64, true, 0u64, .None, "LIVE", c)
+    assert narrow_live.lines[0u64].contains("● LIVE")
+    assert fleet.terminal.visible_length(narrow_live.lines[0u64]) <= 28u64
+
+    let narrow_ans = render_preview_with_cursor(agy, 28u64, 6u64, true, 0u64, .None, "ANSWER", c)
+    assert narrow_ans.lines[0u64].contains("● ANSWER")
+    assert fleet.terminal.visible_length(narrow_ans.lines[0u64]) <= 28u64
+
+    let wide = render_preview_with_cursor(agy, 100u64, 6u64, false, 0u64, .None, "LIVE", c)
+    assert wide.lines[0u64].contains("⧖1 background")
+
+    let app = TuiApp.new()
+    app.update_states([agy])
+    let frame = render_at(app, fleet.terminal.TerminalSize { rows: 20u64, cols: 80u64 }, 100i64, c)
+    let tiny = render_at(app, fleet.terminal.TerminalSize { rows: 4u64, cols: 10u64 }, 100i64, c)
+    let off1 = frame.find("\x1b[?7l") catch { _ => 999999u64 }
+    let on1 = frame.find("\x1b[?7h") catch { _ => 0u64 }
+    assert on1 > off1
+    let off2 = tiny.find("\x1b[?7l") catch { _ => 999999u64 }
+    let on2 = tiny.find("\x1b[?7h") catch { _ => 0u64 }
+    assert on2 > off2
+}

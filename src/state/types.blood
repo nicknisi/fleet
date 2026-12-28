@@ -1,0 +1,329 @@
+namespace fleet.state
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AgentStatus {
+    Permit,
+    Question,
+    Done,
+    Busy,
+    Idle,
+    Shell,
+    Down,
+}
+
+pub fn AgentStatus.wire_name(s: AgentStatus) -> str {
+    match s {
+        .Permit => "PERMIT",
+        .Question => "QUESTION",
+        .Done => "DONE",
+        .Busy => "BUSY",
+        .Idle => "IDLE",
+        .Shell => "SHELL",
+        .Down => "DOWN",
+    }
+}
+
+pub fn AgentStatus.from_wire(s: str) -> Option<AgentStatus> {
+    match s {
+        "PERMIT" => .Some(.Permit),
+        "QUESTION" => .Some(.Question),
+        "DONE" => .Some(.Done),
+        "BUSY" => .Some(.Busy),
+        "IDLE" => .Some(.Idle),
+        "SHELL" => .Some(.Shell),
+        "DOWN" => .Some(.Down),
+        _ => .None,
+    }
+}
+
+pub const ACK_ALL_RANGE: str = "__ack_all__"
+pub const SIDEBAR_RANGE: str = "__sidebar__"
+pub const FLEET_PANE_TITLE: str = "fleet"
+
+pub fn status_priority(status: AgentStatus) -> u64 {
+    match status {
+        .Permit => 0u64,
+        .Question => 1u64,
+        .Done => 2u64,
+        .Busy => 3u64,
+        .Idle => 4u64,
+        .Shell => 5u64,
+        .Down => 6u64,
+    }
+}
+
+pub fn compare_status(a: AgentStatus, b: AgentStatus) -> Ordering {
+    let pa = status_priority(a)
+    let pb = status_priority(b)
+    if pa < pb { .Less } else if pa > pb { .Greater } else { .Equal }
+}
+
+pub fn needs_attention(status: AgentStatus) -> bool {
+    status is .Permit | .Question | .Done
+}
+
+pub fn format_age_delta(delta_secs: i64) -> str {
+    let d: u64 = if delta_secs <= 0i64 { 0u64 } else { delta_secs.to_u64() }
+    if d < 5u64 { return "now" }
+    if d < 60u64 { return "${d}s" }
+    if d < 3600u64 { return "${d / 60u64}m" }
+    if d < 86400u64 { return "${d / 3600u64}h" }
+    "${d / 86400u64}d"
+}
+
+@derive(Eq, Show)
+pub struct StatusDisplay {
+    pub icon: str,
+    pub label: str,
+    pub color: str,
+}
+
+pub fn status_display(status: AgentStatus) -> StatusDisplay {
+    match status {
+        .Permit => StatusDisplay { icon: "⚠", label: "waiting", color: "red" },
+        .Question => StatusDisplay { icon: "?", label: "asking", color: "red" },
+        .Done => StatusDisplay { icon: "●", label: "ready", color: "green" },
+        .Busy => StatusDisplay { icon: "⠋", label: "working", color: "yellow" },
+        .Idle => StatusDisplay { icon: "○", label: "idle", color: "brightblack" },
+        .Shell => StatusDisplay { icon: "■", label: "shell", color: "brightblack" },
+        .Down => StatusDisplay { icon: "○", label: "down", color: "brightblack" },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackingKind {
+    Hook,
+    Discovery,
+    Shell,
+}
+
+pub fn TrackingKind.wire_name(t: TrackingKind) -> str {
+    match t {
+        .Hook => "hook",
+        .Discovery => "discovery",
+        .Shell => "shell",
+    }
+}
+
+pub fn TrackingKind.from_wire(s: str) -> Option<TrackingKind> {
+    match s {
+        "hook" => .Some(.Hook),
+        "discovery" => .Some(.Discovery),
+        "shell" => .Some(.Shell),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DecisionWinner {
+    Hook,
+    Event,
+    Scrape,
+    Default,
+}
+
+pub fn DecisionWinner.wire_name(w: DecisionWinner) -> str {
+    match w {
+        .Hook => "hook",
+        .Event => "event",
+        .Scrape => "scrape",
+        .Default => "default",
+    }
+}
+
+pub fn DecisionWinner.from_wire(s: str) -> Option<DecisionWinner> {
+    match s {
+        "hook" => .Some(.Hook),
+        "event" => .Some(.Event),
+        "scrape" => .Some(.Scrape),
+        "default" => .Some(.Default),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StateCandidates {
+    pub hook: Option<AgentStatus>,
+    pub event: Option<AgentStatus>,
+    pub scrape: Option<AgentStatus>,
+}
+
+@derive(Eq, Show)
+pub struct StateDecision {
+    pub final_status: AgentStatus,
+    pub candidates: StateCandidates,
+    pub hook_ts: i64,
+    pub event_ts: Option<i64>,
+    pub now: i64,
+    pub winner: DecisionWinner,
+    pub reason: str,
+    pub working_timeout_fired: bool,
+    pub scrape_rule_id: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct AgentState {
+    pub background_task_count: Option<u64> = .None,
+    pub pane_id: str,
+    pub pane_num: u64,
+    pub pane_pid: Option<u64> = .None,
+    pub session: str,
+    pub window: str,
+    pub window_id: str,
+    pub pane_left: Option<u64> = .None,
+    pub pane_top: Option<u64> = .None,
+    pub claude_name: Option<str> = .None,
+    pub agent_name: Option<str> = .None,
+    pub custom_name: Option<str> = .None,
+    pub status: AgentStatus,
+    pub tool: Option<str> = .None,
+    pub project: Option<str> = .None,
+    pub branch: Option<str> = .None,
+    pub git: Option<GitMetadata> = .None,
+    pub ports: Vec<u64> = [],
+    pub ts: i64 = 0i64,
+    pub agent_type: str = "",
+    pub tracking: Option<TrackingKind> = .None,
+    pub pane_title: Option<str> = .None,
+    pub decision: Option<StateDecision> = .None,
+}
+
+pub fn extract_claude_name(pane_title: str) -> Option<str> {
+    let trimmed = pane_title.trim()
+    if !trimmed.starts_with("✳") { return .None }
+    // '✳' is 3 UTF-8 bytes
+    let name = trimmed[3u64..trimmed.len()].trim()
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+priv fn path_last_nonempty_segment(cwd: str) -> str {
+    let last = ""
+    for part in cwd.split("/") {
+        if !part.is_empty() {
+            last = part.clone()
+        }
+    }
+    last
+}
+
+pub fn extract_pi_title_name(pane_title: str, cwd: str) -> Option<str> {
+    let t = pane_title.trim()
+    if !t.is_empty() {
+        let first = std.text.decode_char(t, 0u64)
+        if first.c >= 0x2800u32 && first.c <= 0x28ffu32
+            && first.len < t.len()
+            && t.byte(first.len) == 0x20u8
+        {
+            t = t[(first.len + 1u64)..t.len()].clone()
+        }
+    }
+    if t.is_empty() { return .None }
+    let dir = path_last_nonempty_segment(cwd)
+
+    if t == "π" || t == "π - $dir" || t == "π — $dir" { return .None }
+
+    let rest = t.clone()
+    if rest.starts_with("π - ") {
+        rest = rest[5u64..rest.len()].clone()
+    } else if rest.starts_with("π — ") {
+        rest = rest[7u64..rest.len()].clone()
+    }
+
+    if !dir.is_empty() {
+        let s1 = " - $dir"
+        let s2 = " — $dir"
+        if rest != dir && rest.ends_with(s1) {
+            rest = rest[0u64..(rest.len() - s1.len())].clone()
+        } else if rest != dir && rest.ends_with(s2) {
+            rest = rest[0u64..(rest.len() - s2.len())].clone()
+        }
+    }
+    let name = rest.trim()
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+pub fn window_label(state: AgentState) -> str {
+    if state.window.is_empty() || state.window == state.session {
+        return state.session.clone()
+    }
+    if state.window == FLEET_PANE_TITLE || state.window.starts_with("☰") {
+        if state.project is .Some(proj) {
+            let parts = proj.split("/")
+            if !parts.is_empty() {
+                let base = parts[parts.len() - 1u64]
+                if !base.is_empty() { return base.clone() }
+            }
+        }
+        return state.session.clone()
+    }
+    state.window.clone()
+}
+
+pub fn session_label(state: AgentState) -> str {
+    let label = window_label(state)
+    if label == state.session { state.session.clone() } else { "${state.session}:$label" }
+}
+
+pub fn where_label(state: AgentState) -> str {
+    let label = window_label(state)
+    if label == state.session { state.session.clone() } else { "$label [${state.session}]" }
+}
+
+pub fn agent_session_name(state: AgentState) -> Option<str> {
+    if state.agent_name is .Some(n) { return .Some(n.clone()) }
+    if state.claude_name is .Some(n) { return .Some(n.clone()) }
+    .None
+}
+
+pub fn display_name(state: AgentState) -> str {
+    if state.custom_name is .Some(n) { return n.clone() }
+    if agent_session_name(state) is .Some(n) { return n }
+    session_label(state)
+}
+
+pub fn session_display(state: AgentState) -> str {
+    match state.custom_name {
+        .Some(n) => n.clone(),
+        .None => state.session.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct HookStatus {
+    pub state: str,
+    pub pane: str,
+    pub session: str,
+    pub tool: str,
+    pub name: Option<str>,
+    pub ts: i64,
+    pub tmux_pid: u64,
+}
+
+@derive(Eq, Show)
+pub struct ResolvedHookStatus {
+    pub state: str,
+    pub pane: str,
+    pub session: str,
+    pub tool: str,
+    pub name: Option<str>,
+    pub ts: i64,
+    pub tmux_pid: u64,
+    pub agent: str,
+    pub status_dir: str,
+}
+
+@derive(Eq, Show)
+pub struct EventEntry {
+    pub event: str,
+    pub ts: i64,
+    pub tool: Option<str> = .None,
+    pub stop_reason: Option<str> = .None,
+    pub background_tasks: bool = false,
+    pub notification_type: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct DetectResult {
+    pub status: Option<AgentStatus>,
+    pub rule_id: Option<str>,
+}

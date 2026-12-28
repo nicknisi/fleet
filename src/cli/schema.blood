@@ -1,0 +1,219 @@
+namespace fleet.cli
+
+pub const SCHEMA_VERSION: str = "fleet.observe/v1"
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Ok,
+    NoAgents,
+    NoMatch,
+    Ambiguous,
+    TmuxUnavailable,
+    StaleData,
+    Unknown,
+}
+
+pub fn Outcome.wire_name(o: Outcome) -> str {
+    match o {
+        .Ok => "ok",
+        .NoAgents => "no_agents",
+        .NoMatch => "no_match",
+        .Ambiguous => "ambiguous",
+        .TmuxUnavailable => "tmux_unavailable",
+        .StaleData => "stale_data",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn is_agent(state: fleet.state.AgentState) -> bool {
+    !state.agent_type.is_empty()
+}
+
+pub fn classify_outcome(
+    tmux_ok: bool,
+    total_agents: u64,
+    selector_applied: bool,
+    matched_agents: u64,
+) -> Outcome {
+    if !tmux_ok {
+        return if total_agents > 0u64 { .StaleData } else { .TmuxUnavailable }
+    }
+    if selector_applied && matched_agents == 0u64 { return .NoMatch }
+    if total_agents == 0u64 { return .NoAgents }
+    .Ok
+}
+
+pub fn outcome_exit_code(outcome: Outcome) -> u8 {
+    match outcome {
+        .Ok | .NoAgents | .StaleData => EXIT_OK,
+        .NoMatch => EXIT_NO_MATCH,
+        .Ambiguous => EXIT_AMBIGUOUS,
+        .TmuxUnavailable => EXIT_TMUX_UNAVAILABLE,
+        .Unknown => EXIT_USAGE,
+    }
+}
+
+priv fn write_git_json(mut w: std.json.Writer, g: fleet.state.GitMetadata) {
+    w.begin_object()
+    w.field_str("repoId", g.repo_id)
+    w.field_str("commonDir", g.common_dir)
+    w.field_str("worktreeRoot", g.worktree_root)
+    match g.branch {
+        .Some(b) => w.field_str("branch", b),
+        .None => w.field_null("branch"),
+    }
+    w.field_bool("detached", g.detached)
+    match g.head {
+        .Some(h) => w.field_str("head", h),
+        .None => w.field_null("head"),
+    }
+    w.field_bool("dirty", g.dirty)
+    w.field_u64("staged", g.staged)
+    w.field_u64("unstaged", g.unstaged)
+    w.field_u64("untracked", g.untracked)
+    w.field_i64("ahead", g.ahead)
+    w.field_i64("behind", g.behind)
+    match g.upstream {
+        .Some(u) => w.field_str("upstream", u),
+        .None => w.field_null("upstream"),
+    }
+    w.key("diffstat")
+    w.begin_object()
+    w.field_u64("files", g.diffstat.files)
+    w.field_u64("added", g.diffstat.added)
+    w.field_u64("removed", g.diffstat.removed)
+    w.end_object()
+    w.end_object()
+}
+
+pub fn write_agent_view_json(mut w: std.json.Writer, state: fleet.state.AgentState, repo_sibling_count: u64) {
+    w.begin_object()
+    w.field_str("pane", state.pane_id)
+    w.field_u64("paneNum", state.pane_num)
+    w.field_str("windowId", state.window_id)
+    w.field_str("window", state.window)
+    w.field_str("windowLabel", fleet.state.window_label(state))
+    w.field_str("session", state.session)
+    w.field_str("sessionLabel", fleet.state.session_label(state))
+    w.field_str("label", fleet.state.display_name(state))
+    w.field_str("agentType", state.agent_type)
+    let tracking_str = match state.tracking {
+        .Some(tr) => tr.wire_name(),
+        .None => if !state.agent_type.is_empty() { "hook" } else { "shell" },
+    }
+    w.field_str("tracking", tracking_str)
+    w.field_str("status", state.status.wire_name())
+    w.field_bool("needsAttention", fleet.state.needs_attention(state.status))
+
+    match state.decision {
+        .Some(d) => {
+            w.field_str("source", d.winner.wire_name())
+            w.key("candidates")
+            w.begin_object()
+            match d.candidates.hook {
+                .Some(s) => w.field_str("hook", s.wire_name()),
+                .None => w.field_null("hook"),
+            }
+            match d.candidates.event {
+                .Some(s) => w.field_str("event", s.wire_name()),
+                .None => w.field_null("event"),
+            }
+            match d.candidates.scrape {
+                .Some(s) => w.field_str("scrape", s.wire_name()),
+                .None => w.field_null("scrape"),
+            }
+            w.end_object()
+            match d.scrape_rule_id {
+                .Some(id) => w.field_str("scrapeRuleId", id),
+                .None => w.field_null("scrapeRuleId"),
+            }
+            w.field_str("reason", d.reason)
+            w.field_bool("workingTimeoutFired", d.working_timeout_fired)
+        }
+        .None => {
+            w.field_null("source")
+            w.field_null("candidates")
+            w.field_null("scrapeRuleId")
+            w.field_null("reason")
+            w.field_bool("workingTimeoutFired", false)
+        }
+    }
+
+    w.field_i64("ts", state.ts)
+    let ts_kind = if state.tracking == .Some(.Discovery) { "observed" } else { "state_change" }
+    w.field_str("timestampKind", ts_kind)
+    match state.decision {
+        .Some(d) => {
+            w.field_i64("hookTs", d.hook_ts)
+            match d.event_ts {
+                .Some(ets) => w.field_i64("eventTs", ets),
+                .None => w.field_null("eventTs"),
+            }
+        }
+        .None => {
+            w.field_null("hookTs")
+            w.field_null("eventTs")
+        }
+    }
+
+    match state.tool {
+        .Some(t) => w.field_str("tool", t),
+        .None => w.field_null("tool"),
+    }
+    match state.project {
+        .Some(p) => w.field_str("project", p),
+        .None => w.field_null("project"),
+    }
+    match state.branch {
+        .Some(b) => w.field_str("branch", b),
+        .None => w.field_null("branch"),
+    }
+    w.key("ports")
+    w.begin_array()
+    for p in state.ports {
+        w.u64(p)
+    }
+    w.end_array()
+    match state.git {
+        .Some(g) => {
+            w.key("git")
+            write_git_json(mut w, g)
+        }
+        .None => w.field_null("git"),
+    }
+    w.field_u64("repoSiblingCount", repo_sibling_count)
+    w.end_object()
+}
+
+pub fn encode_envelope_json(
+    agents: [fleet.state.AgentState],
+    group_agents: [fleet.state.AgentState],
+    outcome: Outcome,
+    selector: Option<str>,
+    now_ms: i64,
+    extra_type: Option<str>,
+) -> str {
+    let groups = fleet.state.compute_repo_groups(group_agents)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", SCHEMA_VERSION)
+    w.field_str("outcome", outcome.wire_name())
+    w.field_i64("queriedAt", now_ms)
+    match selector {
+        .Some(sel) => w.field_str("selector", sel),
+        .None => w.field_null("selector"),
+    }
+    w.field_u64("count", agents.len())
+    w.key("agents")
+    w.begin_array()
+    for a in agents {
+        let sib = fleet.state.sibling_worktree_count(a, groups)
+        write_agent_view_json(mut w, a, sib)
+    }
+    w.end_array()
+    if extra_type is .Some(t) {
+        w.field_str("type", t)
+    }
+    w.end_object()
+    w.finish()
+}
