@@ -8,6 +8,9 @@ permissions:
   contents: write
   pull-requests: write
 
+env:
+  BLOOD_VERSION: '0.0.25'
+
 jobs:
   release-please:
     runs-on: ubuntu-latest
@@ -29,30 +32,41 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            target: bun-darwin-arm64
+            target: macos-arm64
             artifact: fleet-darwin-arm64
           - os: macos-latest
-            target: bun-darwin-x64
+            target: macos-x64
             artifact: fleet-darwin-x86_64
           - os: ubuntu-latest
-            target: bun-linux-x64
+            target: linux-x64
             artifact: fleet-linux-x86_64
-          - os: ubuntu-latest
-            target: bun-linux-arm64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
             artifact: fleet-linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
+      - name: Ensure Clang is installed (Linux)
+        if: runner.os == 'Linux'
+        run: command -v clang >/dev/null || (sudo apt-get update && sudo apt-get install -y clang)
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" pkg fetch
 
       - name: Compile binary
-        run: bun build --compile --minify --target=${{ matrix.target }} index.ts --outfile fleet
+        env:
+          BLOOD_CPU: generic
+        run: blood build fleet.main --release --target=${{ matrix.target }} -o fleet
+
+      - name: Ad-hoc sign binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - fleet
+          codesign --verify --strict fleet
 
       - name: Package tarball
         run: tar czf ${{ matrix.artifact }}.tar.gz fleet hooks .claude-plugin

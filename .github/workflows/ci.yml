@@ -71,23 +71,54 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
       - run: blood test
       - run: bun run test:pi
+      - run: bun test ./e2e/release-matrix.test.ts
 
   compile:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+            smoke: true
+          - os: macos-latest
+            target: macos-x64
+            smoke: false
+          - os: ubuntu-latest
+            target: linux-x64
+            smoke: true
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            smoke: true
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure Clang is installed (Linux)
+        if: runner.os == 'Linux'
+        run: command -v clang >/dev/null || (sudo apt-get update && sudo apt-get install -y clang)
       - name: Install Blood
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" pkg fetch
       - uses: oven-sh/setup-bun@v2
+        if: matrix.smoke
         with:
           bun-version: ${{ env.BUN_VERSION }}
-      - run: blood build fleet.main -o dist/fleet
-      # Smoke-test the freshly compiled standalone binary end to end (no tmux
-      # required): version, help, unknown-command exit code, statusline render.
-      - run: bun run test:smoke
+      - name: Compile release binary
+        env:
+          BLOOD_CPU: generic
+        run: blood build fleet.main --release --target=${{ matrix.target }} -o dist/fleet
+      - name: Ad-hoc sign binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - dist/fleet
+          codesign --verify --strict dist/fleet
+      # Smoke-test native host builds end to end (no tmux required).
+      - if: matrix.smoke
+        run: bun run test:smoke
+      - if: ${{ !matrix.smoke }}
+        run: file dist/fleet | grep -q "x86_64"
 
   e2e:
     runs-on: ubuntu-latest

@@ -1,6 +1,6 @@
 namespace fleet.cli
 
-pub const VERSION: str = "0.32.1"
+pub const VERSION: str = "0.32.1" // x-release-please-version
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())? } catch { _ => () }
