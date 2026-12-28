@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.33.0](https://github.com/nicknisi/fleet/compare/v0.32.1...v0.33.0) (2026-12-28)
+
+
+### Features
+
+* rewrite fleet in Blood with Antigravity CLI discovery and OpenCode/Codex question fixes ([ed0944d](https://github.com/nicknisi/fleet/commit/ed0944de033a4cb7214c58d79786fc023eb322fc))
+
 ## [0.32.1](https://github.com/nicknisi/fleet/compare/v0.32.0...v0.32.1) (2026-11-23)
 
 

@@ -1,6 +1,6 @@
 Package {
     name: "fleet"
-    version: "0.32.1" // x-release-please-version
+    version: "0.33.0" // x-release-please-version
     toolchain: "0.0.25"
     src: "src"
     entry: "fleet.main"
