@@ -1,0 +1,35 @@
+namespace fleet.cli
+
+pub fn run_next(states: [fleet.state.AgentState]) -> u8 needs { std.sys.Env, std.sys.Process } {
+    let waiting: Vec<fleet.state.AgentState> = []
+    for s in states {
+        if fleet.state.needs_attention(s.status) {
+            waiting.push(s.clone())
+        }
+    }
+    waiting.sort_by { a, b => fleet.state.compare_status(a.status, b.status) }
+    if waiting.is_empty() {
+        fleet.tmux.display_message("No waiting agents", 3000u64)
+        return 0u8
+    }
+
+    let target_idx: u64 = 0u64
+    if fleet.tmux.current_pane_id() is .Some(cur) {
+        for i in 0u64..waiting.len() {
+            if waiting[i].pane_id == cur {
+                target_idx = (i + 1u64) % waiting.len()
+                break
+            }
+        }
+    }
+    let target_pane = waiting[target_idx].pane_id
+    try {
+        fleet.tmux.switch_client(target_pane, .None)?
+        0u8
+    } catch {
+        _ => {
+            fleet.tmux.display_message("Failed to switch to $target_pane", 3000u64)
+            1u8
+        }
+    }
+}

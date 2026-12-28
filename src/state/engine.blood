@@ -1,0 +1,165 @@
+namespace fleet.state
+
+pub const WORKING_TIMEOUT_SECS: i64 = 180i64
+
+pub struct FuseInput {
+    pub hook_state: str,
+    pub hook_ts: i64,
+    pub event_status: Option<AgentStatus>,
+    pub event_ts: Option<i64> = .None,
+    pub scrape_status: Option<AgentStatus>,
+    pub scrape_rule_id: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct FuseResult {
+    pub status: AgentStatus,
+    pub decision: StateDecision,
+}
+
+pub fn map_hook_state(state: str) -> AgentStatus {
+    match state {
+        "permit" => .Permit,
+        "question" => .Question,
+        "done" | "completed" => .Done,
+        "working" => .Busy,
+        "waiting" => .Permit,
+        _ => .Idle,
+    }
+}
+
+pub fn hook_state_for_status(status: AgentStatus) -> str {
+    match status {
+        .Permit => "permit",
+        .Question => "question",
+        .Done => "done",
+        .Busy => "working",
+        _ => "idle",
+    }
+}
+
+pub fn fuse_discovered_state(working: bool, scrape_status: Option<AgentStatus>, now: i64) -> AgentStatus {
+    let ev: Option<AgentStatus> = if working { .Some(.Busy) } else { .None }
+    fuse_state_at(
+        FuseInput {
+            hook_state: "idle",
+            hook_ts: now,
+            event_status: ev,
+            event_ts: .None,
+            scrape_status,
+            scrape_rule_id: .None,
+        },
+        now,
+    ).status
+}
+
+pub fn fuse_state_at(input: FuseInput, now: i64) -> FuseResult {
+    let hook_candidate = map_hook_state(input.hook_state)
+    let candidates = StateCandidates {
+        hook: .Some(hook_candidate),
+        event: input.event_status,
+        scrape: input.scrape_status,
+    }
+
+    if input.scrape_status is .Some(st) && (st == .Permit || st == .Question) {
+        return FuseResult {
+            status: st,
+            decision: StateDecision {
+                final_status: st,
+                candidates,
+                hook_ts: input.hook_ts,
+                event_ts: input.event_ts,
+                now,
+                winner: .Scrape,
+                reason: "scraper read an on-screen permission/question prompt — trusted absolutely",
+                working_timeout_fired: false,
+                scrape_rule_id: input.scrape_rule_id.clone(),
+            },
+        }
+    }
+
+    let from_event = input.event_status.is_some()
+    let derived = match input.event_status {
+        .Some(s) => s,
+        .None => hook_candidate,
+    }
+    let latest_ts = match input.event_ts {
+        .Some(ets) if ets > input.hook_ts => ets,
+        _ => input.hook_ts,
+    }
+    let activity_age = now - latest_ts
+    let working_timeout_fired = false
+    if derived == .Busy && activity_age >= WORKING_TIMEOUT_SECS {
+        derived = .Idle
+        working_timeout_fired = true
+    }
+
+    let protected_from_spinner = input.scrape_rule_id == .Some("busy.spinner-glyph") && needs_attention(derived)
+    if input.scrape_status == .Some(.Busy) && !protected_from_spinner {
+        return FuseResult {
+            status: .Busy,
+            decision: StateDecision {
+                final_status: .Busy,
+                candidates,
+                hook_ts: input.hook_ts,
+                event_ts: input.event_ts,
+                now,
+                winner: .Scrape,
+                reason: "scraper saw a live working indicator",
+                working_timeout_fired,
+                scrape_rule_id: input.scrape_rule_id.clone(),
+            },
+        }
+    }
+
+    if input.scrape_status == .Some(.Idle) && (derived == .Permit || derived == .Question) {
+        return FuseResult {
+            status: .Idle,
+            decision: StateDecision {
+                final_status: .Idle,
+                candidates,
+                hook_ts: input.hook_ts,
+                event_ts: input.event_ts,
+                now,
+                winner: .Scrape,
+                reason: "screen shows a bare prompt — a stale permit/question was cleared",
+                working_timeout_fired,
+                scrape_rule_id: input.scrape_rule_id.clone(),
+            },
+        }
+    }
+
+    let winner: DecisionWinner = if working_timeout_fired {
+        .Default
+    } else if from_event {
+        .Event
+    } else {
+        .Hook
+    }
+    let reason = if working_timeout_fired {
+        "BUSY aged ${activity_age}s ≥ ${WORKING_TIMEOUT_SECS}s — decayed to idle"
+    } else if from_event {
+        "derived from the latest JSONL event"
+    } else {
+        "derived from the hook status file"
+    }
+    FuseResult {
+        status: derived,
+        decision: StateDecision {
+            final_status: derived,
+            candidates,
+            hook_ts: input.hook_ts,
+            event_ts: input.event_ts,
+            now,
+            winner,
+            reason,
+            working_timeout_fired,
+            scrape_rule_id: input.scrape_rule_id.clone(),
+        },
+    }
+}
+
+pub fn fuse_state(input: FuseInput) -> FuseResult needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    fuse_state_at(input, now)
+}

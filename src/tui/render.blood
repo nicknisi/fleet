@@ -1,0 +1,184 @@
+namespace fleet.tui
+
+priv const SYNC_BEGIN: str = "\x1b[?2026h"
+priv const SYNC_END: str = "\x1b[?2026l"
+
+pub fn render_at(
+    app: TuiApp,
+    size: fleet.terminal.TerminalSize,
+    now_secs: i64,
+    c: fleet.terminal.ColorConfig,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let cols = size.cols
+    let rows = size.rows
+
+    out.push_str(SYNC_BEGIN)
+    out.push_str("\x1b[?25l\x1b[H")
+
+    if cols < 20u64 || rows < 6u64 {
+        out.push_str("${c.gray()}Terminal too small${c.reset()}\x1b[K\x1b[?25l")
+        out.push_str(SYNC_END)
+        return out.to_str() ?? ""
+    }
+
+    let header_lines = render_header(app, cols, c)
+    for hl in header_lines {
+        out.push_str(hl)
+        out.push_str("\x1b[K\r\n")
+    }
+
+    let footer_raw = render_footer(app, cols, c)
+    let footer_lines: Vec<str> = []
+    if app.action_error is .Some(err) {
+        footer_lines.push(fleet.terminal.truncate_ansi("${c.red()}$err${c.reset()}", cols))
+    }
+    for fl in footer_raw {
+        footer_lines.push(fl.clone())
+    }
+
+    let used_chrome = header_lines.len() + footer_lines.len()
+    let content_rows = if rows > used_chrome { rows - used_chrome } else { 0u64 }
+    let lines_written: u64 = 0u64
+    let cursor_line: Option<u64> = .None
+    let cursor_col: Option<u64> = .None
+
+    let modal_target: Option<fleet.state.AgentState> = match app.action_state() {
+        .Some(st) => .Some(st),
+        .None => app.action_target.clone(),
+    }
+    let modal_lines: Option<Vec<str>> = match modal_target {
+        .Some(sel) => match app.mode {
+            .Send => .Some(render_send_mode(sel, app.send_buffer, cols, c)),
+            .Rename => .Some(render_rename_mode(sel, app.rename_buffer, cols, c)),
+            .ConfirmKill => .Some(render_kill_confirm(sel, c)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+
+    if app.mode == .Help || app.mode == .Decision {
+        let overlay: Vec<str> = if app.mode == .Decision {
+            match app.selected_state() {
+                .Some(sel) => render_decision(sel, c),
+                .None => render_help(c),
+            }
+        } else {
+            render_help(c)
+        }
+        for i in 0u64..content_rows {
+            if i < overlay.len() {
+                out.push_str(fleet.terminal.truncate_ansi(overlay[i], cols))
+            }
+            out.push_str("\x1b[K\r\n")
+            lines_written += 1u64
+        }
+    } else if modal_lines is .Some(ml) {
+        if content_rows > 0u64 {
+            out.push_str("\x1b[K\r\n")
+            lines_written += 1u64
+            let limit = std.num.min(content_rows - 1u64, ml.len())
+            for i in 0u64..limit {
+                out.push_str(fleet.terminal.truncate_ansi(ml[i], cols))
+                out.push_str("\x1b[K\r\n")
+                lines_written += 1u64
+            }
+        }
+    } else if app.mode == .Preview || app.is_live() {
+        let is_pt = app.is_live()
+        let selected = if is_pt { app.action_state() } else { app.selected_state() }
+        let list_w = app.list_width(cols)
+        let preview_w = if cols > list_w + 1u64 { cols - list_w - 1u64 } else { 0u64 }
+
+        if content_rows > 0u64 {
+            out.push_str("\x1b[K\r\n")
+            lines_written += 1u64
+            let split_rows = content_rows - 1u64
+            let session_lines = render_session_list(app, split_rows, list_w, now_secs, c)
+            let live_tag = if app.mode == .Answer { "ANSWER" } else { "LIVE" }
+            let prev = match selected {
+                .Some(st) => render_preview_with_cursor(
+                    st,
+                    preview_w,
+                    split_rows,
+                    is_pt,
+                    app.spinner_frame,
+                    app.preview.clone(),
+                    live_tag,
+                    c,
+                ),
+                .None => PreviewRender { lines: [], cursor: .None },
+            }
+
+            if is_pt {
+                if prev.cursor is .Some(pc) {
+                    cursor_line = .Some(header_lines.len() + 2u64 + pc.row)
+                    cursor_col = .Some(list_w + 2u64 + pc.col)
+                }
+            }
+
+            let divider = if app.dragging {
+                "${c.cyan_bold()}┃${c.reset()}"
+            } else if app.hover_divider {
+                "${c.cyan()}┃${c.reset()}"
+            } else {
+                "${c.gray()}│${c.reset()}"
+            }
+
+            for row in 0u64..split_rows {
+                let sline = if row < session_lines.len() { session_lines[row] } else { "" }
+                let pline = if row < prev.lines.len() { prev.lines[row] } else { "" }
+                out.push_str(sline)
+                let svis = fleet.terminal.visible_length(sline)
+                if svis < list_w {
+                    for _ in 0u64..(list_w - svis) {
+                        out.push_byte(0x20u8)
+                    }
+                }
+                out.push_str(divider)
+                out.push_str(pline)
+                out.push_str("\x1b[0m\x1b[K\r\n")
+                lines_written += 1u64
+            }
+        }
+    } else if content_rows > 0u64 {
+        out.push_str("\x1b[K\r\n")
+        lines_written += 1u64
+        let session_lines = render_session_list(app, content_rows - 1u64, cols, now_secs, c)
+        for line in session_lines {
+            if lines_written >= content_rows { break }
+            out.push_str(line)
+            out.push_str("\x1b[K\r\n")
+            lines_written += 1u64
+        }
+    }
+
+    while lines_written < content_rows {
+        out.push_str("\x1b[K\r\n")
+        lines_written += 1u64
+    }
+
+    let footer_start = if rows >= footer_lines.len() { rows - footer_lines.len() + 1u64 } else { 1u64 }
+    for i in 0u64..footer_lines.len() {
+        let row_num = footer_start + i
+        out.push_str("\x1b[$row_num;1H")
+        out.push_str(footer_lines[i])
+        out.push_str("\x1b[K")
+    }
+
+    if cursor_line is .Some(cl) && cursor_col is .Some(cc) {
+        out.push_str("\x1b[$cl;${cc}H\x1b[?25h")
+    } else {
+        out.push_str("\x1b[?25l")
+    }
+
+    out.push_str(SYNC_END)
+    out.to_str() ?? ""
+}
+
+pub fn render(app: TuiApp, size: fleet.terminal.TerminalSize, c: fleet.terminal.ColorConfig) -> str
+    needs { std.sys.Clock }
+{
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    render_at(app, size, now_secs, c)
+}

@@ -1,0 +1,281 @@
+namespace fleet.cli
+
+pub const VERSION: str = "0.32.1"
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())? } catch { _ => () }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn slice_from(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn print_version() -> u8 needs { std.sys.Stdio } {
+    write_stdout("fleet $VERSION\n")
+    0u8
+}
+
+pub fn print_help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let c = fleet.terminal.ColorConfig.from_env()
+    let logo = "${c.permit()}f${c.question()}l${c.done()}e${c.busy()}e${c.idle()}t${c.reset()}"
+    let quips: [str; 5] = ["herding agents", "cat wrangling", "mission control", "pane management", "vibes: immaculate"]
+    let quip = quips[(std.perf.now_ns() % 5u64)]
+
+    let lines: Vec<str> = [
+        "",
+        "  ${c.bold()}$logo${c.reset()}  ${c.dim()}— $quip${c.reset()}",
+        "",
+        "  ${c.bold()}Dashboard${c.reset()}",
+        "    ${c.idle()}fleet${c.reset()}                           ${c.gray()}Launch TUI ${c.dim()}(preview auto-opens on wide terms)${c.reset()}",
+        "    ${c.idle()}fleet${c.reset()} --preview | --no-preview   ${c.gray()}Force preview on/off${c.reset()}",
+        "",
+        "  ${c.bold()}Commands${c.reset()}",
+        "    ${c.idle()}fleet status${c.reset()} [--tmux] <session>  ${c.gray()}Query agent state${c.reset()}",
+        "    ${c.idle()}fleet status${c.reset()} --statusline        ${c.gray()}Render multi-agent tmux status line${c.reset()}",
+        "    ${c.idle()}fleet next${c.reset()}                       ${c.gray()}Jump to next waiting agent${c.reset()}",
+        "    ${c.idle()}fleet sidebar${c.reset()}                    ${c.gray()}Open/focus the persistent sidebar${c.reset()}",
+        "    ${c.idle()}fleet send${c.reset()} <session> <prompt>    ${c.gray()}Send prompt to session${c.reset()}",
+        "    ${c.idle()}fleet wait${c.reset()} <sel> --state <s>     ${c.gray()}Block until agent reaches state${c.reset()}",
+        "    ${c.idle()}fleet explain${c.reset()} <session>          ${c.gray()}Trace how a session's state was decided${c.reset()}",
+        "    ${c.idle()}fleet reconcile${c.reset()} [--dry-run]      ${c.gray()}Sweep orphan status files${c.reset()}",
+        "",
+        "  ${c.bold()}Observe${c.reset()}  ${c.dim()}— machine-readable ($SCHEMA_VERSION)${c.reset()}",
+        "    ${c.idle()}fleet list${c.reset()} [--json]              ${c.gray()}List every agent${c.reset()}",
+        "    ${c.idle()}fleet status${c.reset()} --json [<sel>]      ${c.gray()}Query agent state as JSON${c.reset()}",
+        "    ${c.idle()}fleet watch${c.reset()} [<sel>] --jsonl      ${c.gray()}Stream state changes as JSON Lines${c.reset()}",
+        "    ${c.idle()}fleet capture${c.reset()} --pane <id>        ${c.gray()}Print a pane's buffer (read-only)${c.reset()}",
+        "    ${c.dim()}selectors: %pane  @window  session  session:window${c.reset()}",
+        "",
+        "  ${c.bold()}Plugin${c.reset()}",
+        "    ${c.idle()}fleet install${c.reset()}                    ${c.gray()}Register as Claude Code plugin${c.reset()}",
+        "    ${c.idle()}fleet install codex${c.reset()}              ${c.gray()}Wire fleet into Codex's hooks + config${c.reset()}",
+        "    ${c.idle()}fleet install pi${c.reset()}                 ${c.gray()}Wire fleet into pi as a package extension${c.reset()}",
+        "    ${c.idle()}fleet uninstall${c.reset()}                  ${c.gray()}Remove plugin registration${c.reset()}",
+        "    ${c.idle()}fleet uninstall codex${c.reset()}            ${c.gray()}Remove fleet's Codex hooks + config${c.reset()}",
+        "    ${c.idle()}fleet uninstall pi${c.reset()}               ${c.gray()}Remove fleet's pi extension${c.reset()}",
+        "    ${c.idle()}fleet doctor${c.reset()}                     ${c.gray()}Health check${c.reset()}",
+        "",
+        "  ${c.bold()}Tmux${c.reset()}",
+        "    ${c.idle()}fleet statusline${c.reset()} --inject        ${c.gray()}Add fleet status to tmux row 2 (+ click bindings)${c.reset()}",
+        "    ${c.idle()}fleet statusline${c.reset()} --inject --force ${c.gray()}Re-apply even if already injected${c.reset()}",
+        "    ${c.idle()}fleet statusline${c.reset()} --remove        ${c.gray()}Remove fleet status from tmux${c.reset()}",
+        "",
+        "  ${c.permit()}⚠ waiting${c.reset()}  ${c.question()}? asking${c.reset()}  ${c.done()}✓ done${c.reset()}  ${c.busy()}⠋ working${c.reset()}  ${c.idle()}○ idle${c.reset()}",
+        "",
+    ]
+    write_stdout(std.text.join(lines, "\n"))
+    0u8
+}
+
+priv fn is_dashboard_flag(arg: str) -> bool {
+    arg == "--sidebar" || arg == "--preview" || arg == "--no-preview"
+}
+
+priv fn refresh_tmux_status() needs { std.sys.Env, std.sys.Process } {
+    let _ = fleet.tmux.tmux(["refresh-client", "-S"])
+}
+
+priv fn with_stale_fallback(
+    move live: Vec<fleet.state.AgentState>,
+    tmux_ok: bool,
+) -> Vec<fleet.state.AgentState> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if tmux_ok { return live }
+    fleet.state.read_fresh_agent_snapshot(300i64) ?? live
+}
+
+/// Dispatch CLI commands. Returns `.Some(exit_code)` when handled, or `.None` to launch TUI.
+pub fn handle_cli(args: [str]) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Signals }
+{
+    if has_flag(args, "--version") || has_flag(args, "-v") { return .Some(print_version()) }
+    if has_flag(args, "--help") || has_flag(args, "-h") { return .Some(print_help()) }
+    if args.is_empty() || is_dashboard_flag(args[0u64]) { return .None }
+
+    let command = args[0u64]
+    let registry = fleet.agents.AgentRegistry.load()
+    let dirs = registry.dirs
+    let status_dirs = registry.status_dirs()
+    let eng = fleet.state.RefreshEngine.new()
+    eng.reload_renames()
+
+    let rest = slice_from(args, 1u64)
+
+    match command {
+        "status" => {
+            if has_flag(args, "--statusline") {
+                if fleet.state.read_fresh_segment_cache(6i64) is .Some(cached) {
+                    if !cached.is_empty() { write_stdout("$cached\n") }
+                    return .Some(0u8)
+                }
+                let states = eng.full_refresh_states(dirs.view_of(), false)
+                let segment = format_status_line(states.view_of(), chip_separator())
+                fleet.state.write_segment_cache_once(segment)
+                if !segment.is_empty() { write_stdout("$segment\n") }
+                if rollup_enabled() { emit_window_colors_once(states.view_of()) }
+                return .Some(0u8)
+            }
+            let json = has_flag(args, "--json")
+            let live = eng.full_refresh_states(dirs.view_of(), true)
+            let states = if json { with_stale_fallback(move live, eng.last_tmux_ok) } else { move live }
+            if json {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let r = run_status_json(rest.view_of(), states.view_of(), eng.last_tmux_ok, now_ms)
+                write_stdout("${r.stdout}\n")
+                return .Some(r.code)
+            }
+            let output = run_status(rest.view_of(), states.view_of())
+            if !output.is_empty() { write_stdout("$output\n") }
+            .Some(0u8)
+        }
+        "list" => {
+            let json = has_flag(args, "--json")
+            let live = eng.full_refresh_states(dirs.view_of(), true)
+            let states = if json { with_stale_fallback(move live, eng.last_tmux_ok) } else { move live }
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let r = run_list(rest.view_of(), states.view_of(), eng.last_tmux_ok, now_ms)
+            if !r.stdout.is_empty() { write_stdout("${r.stdout}\n") }
+            .Some(r.code)
+        }
+        "watch" => {
+            let selectors: Vec<str> = []
+            for a in rest {
+                if !a.starts_with("--") { selectors.push(a.clone()) }
+            }
+            .Some(run_watch_live(selectors.view_of(), mut eng, dirs.view_of()))
+        }
+        "capture" => {
+            let lp = fleet.tmux.list_panes_result()
+            let sels: Vec<fleet.state.Selectable> = []
+            for p in lp.panes {
+                sels.push(fleet.state.Selectable {
+                    pane_id: p.pane_id.clone(),
+                    window_id: p.window_id.clone(),
+                    session: p.session_name.clone(),
+                    window: p.window_name.clone(),
+                })
+            }
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let parsed = parse_capture_args(rest.view_of())
+            let (out, err_out, code) = run_capture_with(
+                parsed,
+                sels.view_of(),
+                lp.ok,
+                now_ms,
+                { pid, n => fleet.tmux.capture_pane_plain(pid, n) },
+            )
+            if !out.is_empty() { write_stdout(out) }
+            if !err_out.is_empty() {
+                let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(err_out).view_of())? } catch { _ => () }
+            }
+            .Some(code)
+        }
+        "next" => {
+            let states = eng.full_refresh_states(dirs.view_of(), true)
+            .Some(run_next(states.view_of()))
+        }
+        "ack" => {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("Usage: fleet ack <pane-id>")
+                return .Some(1u8)
+            }
+            let target = args[1u64]
+            if target == fleet.state.SIDEBAR_RANGE {
+                return .Some(run_sidebar(slice_from(args, 2u64).view_of()))
+            }
+            if target == fleet.state.ACK_ALL_RANGE {
+                fleet.state.acknowledge_all_ready(dirs.view_of())
+            } else {
+                fleet.state.acknowledge_pane(target, status_dirs.view_of())
+            }
+            refresh_tmux_status()
+            .Some(0u8)
+        }
+        "switch" => {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("Usage: fleet switch <pane-id>")
+                return .Some(1u8)
+            }
+            let target = args[1u64]
+            if target == fleet.state.SIDEBAR_RANGE {
+                return .Some(run_sidebar(slice_from(args, 2u64).view_of()))
+            }
+            if target == fleet.state.ACK_ALL_RANGE {
+                fleet.state.acknowledge_all_ready(dirs.view_of())
+                refresh_tmux_status()
+                return .Some(0u8)
+            }
+            fleet.state.acknowledge_pane(target, status_dirs.view_of())
+            let _ = try { fleet.tmux.switch_client(target, .None)? } catch { _ => () }
+            .Some(0u8)
+        }
+        "sidebar" => .Some(run_sidebar(rest.view_of())),
+        "send" => {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("Usage: fleet send <session> <prompt>")
+                return .Some(1u8)
+            }
+            let session = args[1u64]
+            let prompt_parts: Vec<str> = []
+            for a in slice_from(args, 2u64) {
+                if !a.starts_with("--") { prompt_parts.push(a.clone()) }
+            }
+            let prompt = std.text.join(prompt_parts, " ")
+            if session.is_empty() || prompt.is_empty() {
+                std.sys.Stdio.eprintln("Usage: fleet send <session> <prompt>")
+                return .Some(1u8)
+            }
+            let states = eng.full_refresh_states(dirs.view_of(), true)
+            .Some(run_send(session, prompt, states.view_of(), has_flag(args, "--force")))
+        }
+        "explain" => {
+            if args.len() < 2u64 || args[1u64].is_empty() {
+                std.sys.Stdio.eprintln("Usage: fleet explain <session> [--show-snapshot]")
+                return .Some(1u8)
+            }
+            let states = eng.full_refresh_states(dirs.view_of(), true)
+            .Some(run_explain(args[1u64], states.view_of(), status_dirs.view_of(), has_flag(args, "--show-snapshot")))
+        }
+        "install" => {
+            let sub: Option<str> = if args.len() >= 2u64 { .Some(args[1u64].clone()) } else { .None }
+            .Some(fleet.agents.run_integration_install(sub))
+        }
+        "uninstall" => {
+            let sub: Option<str> = if args.len() >= 2u64 { .Some(args[1u64].clone()) } else { .None }
+            .Some(fleet.agents.run_integration_uninstall(sub))
+        }
+        "notification-open" => .Some(run_notification_open(rest.view_of())),
+        "doctor" => .Some(run_doctor()),
+        "reconcile" => .Some(run_reconcile(has_flag(args, "--dry-run"), has_flag(args, "--verbose"))),
+        "statusline" => {
+            if has_flag(args, "--inject") || has_flag(args, "--install") {
+                return .Some(run_status_line_inject(has_flag(args, "--force")))
+            }
+            if has_flag(args, "--remove") || has_flag(args, "--uninstall") {
+                return .Some(run_status_line_remove())
+            }
+            std.sys.Stdio.eprintln("Usage: fleet statusline --inject [--force] | --remove")
+            .Some(1u8)
+        }
+        "wait" => {
+            let parsed = parse_wait_args(rest.view_of())
+            .Some(run_wait_live(parsed, mut eng, dirs.view_of()))
+        }
+        _ => {
+            std.sys.Stdio.eprintln("Unknown command: $command")
+            .Some(1u8)
+        }
+    }
+}

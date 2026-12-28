@@ -1,0 +1,292 @@
+namespace fleet.state
+
+@derive(Copy, Eq, Show)
+pub struct GitDiffstat {
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
+}
+
+@derive(Eq, Show)
+pub struct GitMetadata {
+    pub repo_id: str,
+    pub common_dir: str,
+    pub worktree_root: str,
+    pub branch: Option<str>,
+    pub detached: bool,
+    pub head: Option<str>,
+    pub dirty: bool,
+    pub staged: u64,
+    pub unstaged: u64,
+    pub untracked: u64,
+    pub ahead: i64,
+    pub behind: i64,
+    pub upstream: Option<str>,
+    pub diffstat: GitDiffstat,
+}
+
+@derive(Eq, Show)
+pub struct RevParse {
+    pub common_dir: str,
+    pub worktree_root: str,
+}
+
+priv fn resolve_path(cwd: str, rel_or_abs: str) -> str {
+    if rel_or_abs.starts_with("/") {
+        std.path.normalize(rel_or_abs)
+    } else {
+        std.path.normalize(std.path.join(cwd, rel_or_abs))
+    }
+}
+
+pub fn parse_rev_parse(stdout: str, cwd: str) -> Option<RevParse> {
+    let lines: Vec<str> = []
+    for line in stdout.split("\n") {
+        if !line.is_empty() {
+            lines.push(line.clone())
+        }
+    }
+    if lines.len() < 2u64 { return .None }
+    let common_raw = lines[0u64]
+    let worktree_root = lines[1u64]
+    if common_raw.is_empty() || worktree_root.is_empty() { return .None }
+    .Some(RevParse {
+        common_dir: resolve_path(cwd, common_raw),
+        worktree_root: worktree_root.clone(),
+    })
+}
+
+@derive(Eq, Show)
+pub struct StatusV2 {
+    pub branch: Option<str>,
+    pub detached: bool,
+    pub head: Option<str>,
+    pub upstream: Option<str>,
+    pub ahead: i64,
+    pub behind: i64,
+    pub staged: u64,
+    pub unstaged: u64,
+    pub untracked: u64,
+    pub dirty: bool,
+}
+
+priv fn parse_ab_pair(value: str) -> Option<(i64, i64)> {
+    // "+<ahead> -<behind>"
+    let parts = value.trim().split(" ")
+    let tokens: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() { tokens.push(p.clone()) }
+    }
+    if tokens.len() < 2u64 { return .None }
+    let a_tok = tokens[0u64]
+    let b_tok = tokens[1u64]
+    if !a_tok.starts_with("+") || !b_tok.starts_with("-") { return .None }
+    let ahead = std.num.parse_i64(a_tok[1u64..a_tok.len()]) catch { _ => return .None }
+    let behind = std.num.parse_i64(b_tok[1u64..b_tok.len()]) catch { _ => return .None }
+    .Some((ahead, behind))
+}
+
+pub fn parse_status_v2(stdout: str) -> StatusV2 {
+    let branch: Option<str> = .None
+    let detached = false
+    let head: Option<str> = .None
+    let upstream: Option<str> = .None
+    let ahead: i64 = 0i64
+    let behind: i64 = 0i64
+    let staged: u64 = 0u64
+    let unstaged: u64 = 0u64
+    let untracked: u64 = 0u64
+    let unmerged: u64 = 0u64
+
+    for line in stdout.split("\n") {
+        if line.is_empty() { continue }
+        if line.starts_with("# branch.") {
+            let rest = line[9u64..line.len()]
+            let sp_opt: Option<u64> = try { Option.Some(rest.find(" ")?) } catch { _ => .None }
+            let key: str = match sp_opt {
+                .Some(sp) => rest[0u64..sp].clone(),
+                .None => rest.clone(),
+            }
+            let value: str = match sp_opt {
+                .Some(sp) => rest[(sp + 1u64)..rest.len()].clone(),
+                .None => "",
+            }
+            match key {
+                "oid" => {
+                    head = if value == "(initial)" { .None } else { .Some(value) }
+                }
+                "head" => {
+                    if value == "(detached)" {
+                        detached = true
+                        branch = .None
+                    } else {
+                        branch = .Some(value)
+                    }
+                }
+                "upstream" => {
+                    upstream = if value.is_empty() { .None } else { .Some(value) }
+                }
+                "ab" => {
+                    if parse_ab_pair(value) is .Some(pair) {
+                        ahead = pair.0
+                        behind = pair.1
+                    }
+                }
+                _ => (),
+            }
+            continue
+        }
+        let kind = line.byte(0u64)
+        if kind == 0x31u8 || kind == 0x32u8 {
+            // "1 XY ..." or "2 XY ..."
+            let fields = line.split(" ")
+            if fields.len() >= 2u64 {
+                let xy = fields[1u64]
+                if xy.len() >= 1u64 && xy.byte(0u64) != 0x2eu8 { staged += 1u64 }
+                if xy.len() >= 2u64 && xy.byte(1u64) != 0x2eu8 { unstaged += 1u64 }
+            }
+        } else if kind == 0x75u8 {
+            unmerged += 1u64
+        } else if kind == 0x3fu8 {
+            untracked += 1u64
+        }
+    }
+
+    let dirty = staged > 0u64 || unstaged > 0u64 || untracked > 0u64 || unmerged > 0u64
+    StatusV2 {
+        branch,
+        detached,
+        head,
+        upstream,
+        ahead,
+        behind,
+        staged,
+        unstaged,
+        untracked,
+        dirty,
+    }
+}
+
+pub fn parse_numstat(stdout: str) -> GitDiffstat {
+    let files: u64 = 0u64
+    let added: u64 = 0u64
+    let removed: u64 = 0u64
+    for line in stdout.split("\n") {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 3u64 { continue }
+        files += 1u64
+        if (try { Option.Some(std.num.parse_u64(parts[0u64])?) } catch { _ => .None }) is .Some(a) {
+            added += a
+        }
+        if (try { Option.Some(std.num.parse_u64(parts[1u64])?) } catch { _ => .None }) is .Some(r) {
+            removed += r
+        }
+    }
+    GitDiffstat { files, added, removed }
+}
+
+priv struct GitCmdResult {
+    ok: bool,
+    stdout: str,
+}
+
+priv fn run_git(cwd: str, args: [str]) -> GitCmdResult needs { std.sys.Env, std.sys.Process } {
+    let full_args: Vec<str> = [
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-C",
+        cwd.clone(),
+    ]
+    for a in args {
+        full_args.push(a.clone())
+    }
+    let env_entries: Vec<str> = []
+    let has_opt_locks = false
+    for pair in std.sys.Env.vars() {
+        if pair.0 == "GIT_OPTIONAL_LOCKS" {
+            env_entries.push("GIT_OPTIONAL_LOCKS=0")
+            has_opt_locks = true
+        } else {
+            env_entries.push("${pair.0}=${pair.1}")
+        }
+    }
+    if !has_opt_locks {
+        env_entries.push("GIT_OPTIONAL_LOCKS=0")
+    }
+    let cmd = std.sys.Command {
+        program: "git",
+        args: move full_args,
+        cwd: "",
+        env: .Some(move env_entries),
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => return GitCmdResult { ok: false, stdout: "" }
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => GitCmdResult { ok: true, stdout: out.stdout },
+        _ => GitCmdResult { ok: false, stdout: "" },
+    }
+}
+
+pub fn read_git_metadata(cwd: str) -> Option<GitMetadata> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let rp = run_git(cwd, ["rev-parse", "--git-common-dir", "--show-toplevel"])
+    if !rp.ok { return .None }
+    let .Some(identity) = parse_rev_parse(rp.stdout, cwd) else { return .None }
+
+    let st = run_git(cwd, ["status", "--porcelain=v2", "--branch"])
+    let nd = run_git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "HEAD"])
+
+    let status = if st.ok {
+        parse_status_v2(st.stdout)
+    } else {
+        StatusV2 {
+            branch: .None,
+            detached: false,
+            head: .None,
+            upstream: .None,
+            ahead: 0i64,
+            behind: 0i64,
+            staged: 0u64,
+            unstaged: 0u64,
+            untracked: 0u64,
+            dirty: false,
+        }
+    }
+
+    let diffstat = if nd.ok {
+        parse_numstat(nd.stdout)
+    } else {
+        GitDiffstat { files: 0u64, added: 0u64, removed: 0u64 }
+    }
+
+    let common_dir = try { std.sys.Fs.resolve(identity.common_dir)? } catch { _ => identity.common_dir.clone() }
+
+    .Some(GitMetadata {
+        repo_id: common_dir.clone(),
+        common_dir,
+        worktree_root: identity.worktree_root,
+        branch: status.branch,
+        detached: status.detached,
+        head: status.head,
+        dirty: status.dirty,
+        staged: status.staged,
+        unstaged: status.unstaged,
+        untracked: status.untracked,
+        ahead: status.ahead,
+        behind: status.behind,
+        upstream: status.upstream,
+        diffstat,
+    })
+}
+
+pub fn branch_label(meta: Option<GitMetadata>) -> Option<str> {
+    let .Some(m) = meta else { return .None }
+    if m.detached { return .Some("HEAD") }
+    m.branch.clone()
+}

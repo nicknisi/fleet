@@ -1,0 +1,106 @@
+namespace fleet.state
+
+priv const TAIL_BYTES: u64 = 8192u64
+
+pub fn parse_event_log(content: str) -> Vec<EventEntry> {
+    let entries: Vec<EventEntry> = []
+    for line in content.split("\n") {
+        if line.is_empty() { continue }
+        let .Some(data) = fleet.json.parse(line) else { continue }
+        if !data.is_object() { continue }
+        let event = fleet.json.get_str(data, "event") ?? ""
+        let ts = fleet.json.get_i64(data, "ts") ?? 0i64
+        let tool = fleet.json.get_str(data, "tool")
+        let stop_reason = fleet.json.get_str(data, "stop_reason")
+        let background_tasks = fleet.json.get_bool(data, "background_tasks") ?? false
+        let notification_type = fleet.json.get_str(data, "notification_type")
+        entries.push(EventEntry {
+            event,
+            ts,
+            tool,
+            stop_reason,
+            background_tasks,
+            notification_type,
+        })
+    }
+    entries
+}
+
+pub fn read_last_events(path: str, max_lines: u64) -> Vec<EventEntry> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return [] }
+    let size = st.len
+    if size == 0u64 { return [] }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { _ => return [] }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let read_bytes = std.num.min(size, TAIL_BYTES)
+    let offset = size - read_bytes
+    let buf = std.bytes.Bytes.with_capacity(read_bytes)
+    let _ = try { std.sys.Fs.read_at(fd, offset, read_bytes, mut buf)? } catch { _ => return [] }
+    let text = buf.to_str() ?? ""
+
+    let raw_lines: Vec<str> = []
+    for line in text.split("\n") {
+        if !line.is_empty() {
+            raw_lines.push(line.clone())
+        }
+    }
+    let start_idx: u64 = if size > read_bytes && !raw_lines.is_empty() { 1u64 } else { 0u64 }
+    let usable_count = raw_lines.len() - start_idx
+    let keep_from = if usable_count > max_lines {
+        start_idx + (usable_count - max_lines)
+    } else {
+        start_idx
+    }
+    let slice: Vec<str> = []
+    for i in keep_from..raw_lines.len() {
+        slice.push(raw_lines[i].clone())
+    }
+    parse_event_log(std.text.join(slice, "\n"))
+}
+
+priv fn triggered_by_ask_user_question(events: [EventEntry]) -> bool {
+    if events.len() < 2u64 { return false }
+    let i = events.len() - 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let e = events[i]
+        if e.event == "Stop" || e.event == "SubagentStop" { return false }
+        if e.event == "PreToolUse" {
+            return e.tool == .Some("AskUserQuestion")
+        }
+    }
+    false
+}
+
+pub fn derive_status_from_events(events: [EventEntry]) -> Option<AgentStatus> {
+    if events.is_empty() { return .None }
+    let last = events[events.len() - 1u64]
+
+    if last.event == "Acknowledged" { return .Some(.Idle) }
+
+    if last.event == "Stop" || last.event == "SubagentStop" {
+        if last.background_tasks { return .Some(.Busy) }
+        if last.stop_reason == .Some("tool_use") { return .Some(.Busy) }
+        return .Some(.Done)
+    }
+
+    if last.event == "PreToolUse" {
+        if last.tool == .Some("AskUserQuestion") { return .Some(.Question) }
+        return .Some(.Busy)
+    }
+
+    if last.event == "Notification" {
+        match last.notification_type {
+            .Some("permission_prompt") => {
+                if triggered_by_ask_user_question(events) { return .Some(.Question) }
+                return .Some(.Permit)
+            }
+            .Some("elicitation_dialog") => return .Some(.Question),
+            .Some("idle_prompt") => return .Some(.Done),
+            _ => (),
+        }
+    }
+
+    .None
+}

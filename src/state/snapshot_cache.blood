@@ -1,0 +1,341 @@
+namespace fleet.state
+
+priv const SNAPSHOT_CACHE_VERSION: u64 = 1u64
+priv const SNAPSHOT_WRITE_INTERVAL_MS: i64 = 5_000i64
+
+priv fn snapshot_cache_dir() -> str needs { std.sys.Env } {
+    let uid = std.os.current_euid() ?? 0u32
+    std.path.join(resolve_tmpdir(), "fleet-$uid")
+}
+
+pub fn snapshot_cache_file_path() -> str needs { std.sys.Env } {
+    std.path.join(snapshot_cache_dir(), "agents-${tmux_socket_id()}.json")
+}
+
+priv fn ensure_private_cache_dir() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = snapshot_cache_dir()
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let _ = try { std.sys.Fs.create_dir_mode(dir, 0o700u32)? } catch {
+            _ => {
+                let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => return false }
+            }
+        }
+    }
+    let st = try { std.sys.Fs.lstat(dir)? } catch { _ => return false }
+    st.kind == .Dir
+}
+
+priv fn write_git_metadata_json(mut w: std.json.Writer, g: GitMetadata) {
+    w.begin_object()
+    w.field_str("repoId", g.repo_id)
+    w.field_str("commonDir", g.common_dir)
+    w.field_str("worktreeRoot", g.worktree_root)
+    match g.branch {
+        .Some(b) => w.field_str("branch", b),
+        .None => w.field_null("branch"),
+    }
+    w.field_bool("detached", g.detached)
+    match g.head {
+        .Some(h) => w.field_str("head", h),
+        .None => w.field_null("head"),
+    }
+    w.field_bool("dirty", g.dirty)
+    w.field_u64("staged", g.staged)
+    w.field_u64("unstaged", g.unstaged)
+    w.field_u64("untracked", g.untracked)
+    w.field_i64("ahead", g.ahead)
+    w.field_i64("behind", g.behind)
+    match g.upstream {
+        .Some(u) => w.field_str("upstream", u),
+        .None => w.field_null("upstream"),
+    }
+    w.key("diffstat")
+    w.begin_object()
+    w.field_u64("files", g.diffstat.files)
+    w.field_u64("added", g.diffstat.added)
+    w.field_u64("removed", g.diffstat.removed)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_decision_json(mut w: std.json.Writer, d: StateDecision) {
+    w.begin_object()
+    w.field_str("final", d.final_status.wire_name())
+    w.key("candidates")
+    w.begin_object()
+    match d.candidates.hook {
+        .Some(s) => w.field_str("hook", s.wire_name()),
+        .None => w.field_null("hook"),
+    }
+    match d.candidates.event {
+        .Some(s) => w.field_str("event", s.wire_name()),
+        .None => w.field_null("event"),
+    }
+    match d.candidates.scrape {
+        .Some(s) => w.field_str("scrape", s.wire_name()),
+        .None => w.field_null("scrape"),
+    }
+    w.end_object()
+    w.field_i64("hookTs", d.hook_ts)
+    match d.event_ts {
+        .Some(ts) => w.field_i64("eventTs", ts),
+        .None => w.field_null("eventTs"),
+    }
+    w.field_i64("now", d.now)
+    w.field_str("winner", d.winner.wire_name())
+    w.field_str("reason", d.reason)
+    w.field_bool("workingTimeoutFired", d.working_timeout_fired)
+    match d.scrape_rule_id {
+        .Some(id) => w.field_str("scrapeRuleId", id),
+        .None => w.field_null("scrapeRuleId"),
+    }
+    w.end_object()
+}
+
+pub fn write_agent_state_json(mut w: std.json.Writer, s: AgentState) {
+    w.begin_object()
+    w.field_str("paneId", s.pane_id)
+    w.field_u64("paneNum", s.pane_num)
+    if s.pane_pid is .Some(pid) { w.field_u64("panePid", pid) }
+    w.field_str("session", s.session)
+    w.field_str("window", s.window)
+    w.field_str("windowId", s.window_id)
+    if s.pane_left is .Some(l) { w.field_u64("paneLeft", l) }
+    if s.pane_top is .Some(t) { w.field_u64("paneTop", t) }
+    match s.claude_name {
+        .Some(n) => w.field_str("claudeName", n),
+        .None => w.field_null("claudeName"),
+    }
+    match s.agent_name {
+        .Some(n) => w.field_str("agentName", n),
+        .None => w.field_null("agentName"),
+    }
+    match s.custom_name {
+        .Some(n) => w.field_str("customName", n),
+        .None => w.field_null("customName"),
+    }
+    w.field_str("status", s.status.wire_name())
+    match s.tool {
+        .Some(t) => w.field_str("tool", t),
+        .None => w.field_null("tool"),
+    }
+    match s.project {
+        .Some(p) => w.field_str("project", p),
+        .None => w.field_null("project"),
+    }
+    match s.branch {
+        .Some(b) => w.field_str("branch", b),
+        .None => w.field_null("branch"),
+    }
+    match s.git {
+        .Some(g) => {
+            w.key("git")
+            write_git_metadata_json(mut w, g)
+        }
+        .None => w.field_null("git"),
+    }
+    w.key("ports")
+    w.begin_array()
+    for p in s.ports {
+        w.u64(p)
+    }
+    w.end_array()
+    w.field_i64("ts", s.ts)
+    w.field_str("agentType", s.agent_type)
+    if s.tracking is .Some(tr) { w.field_str("tracking", tr.wire_name()) }
+    if s.pane_title is .Some(pt) { w.field_str("paneTitle", pt) }
+    if s.decision is .Some(dec) {
+        w.key("decision")
+        write_decision_json(mut w, dec)
+    }
+    w.end_object()
+}
+
+priv fn decode_git_metadata_val(v: view std.json.Value) -> Option<GitMetadata> {
+    if !v.is_object() { return .None }
+    let .Some(repo_id) = fleet.json.get_str(v, "repoId") else { return .None }
+    let common_dir = fleet.json.get_str(v, "commonDir") ?? repo_id.clone()
+    let worktree_root = fleet.json.get_str(v, "worktreeRoot") ?? ""
+    let diffstat = match v.get_view("diffstat") {
+        .Some(ds) if ds.is_object() => GitDiffstat {
+            files: fleet.json.get_u64(ds, "files") ?? 0u64,
+            added: fleet.json.get_u64(ds, "added") ?? 0u64,
+            removed: fleet.json.get_u64(ds, "removed") ?? 0u64,
+        },
+        _ => GitDiffstat { files: 0u64, added: 0u64, removed: 0u64 },
+    }
+    .Some(GitMetadata {
+        repo_id,
+        common_dir,
+        worktree_root,
+        branch: fleet.json.get_str(v, "branch"),
+        detached: fleet.json.get_bool(v, "detached") ?? false,
+        head: fleet.json.get_str(v, "head"),
+        dirty: fleet.json.get_bool(v, "dirty") ?? false,
+        staged: fleet.json.get_u64(v, "staged") ?? 0u64,
+        unstaged: fleet.json.get_u64(v, "unstaged") ?? 0u64,
+        untracked: fleet.json.get_u64(v, "untracked") ?? 0u64,
+        ahead: fleet.json.get_i64(v, "ahead") ?? 0i64,
+        behind: fleet.json.get_i64(v, "behind") ?? 0i64,
+        upstream: fleet.json.get_str(v, "upstream"),
+        diffstat,
+    })
+}
+
+priv fn decode_opt_status(v: view std.json.Value, key: str) -> Option<AgentStatus> {
+    let .Some(s) = fleet.json.get_str(v, key) else { return .None }
+    AgentStatus.from_wire(s)
+}
+
+priv fn decode_decision_val(v: view std.json.Value) -> Option<StateDecision> {
+    if !v.is_object() { return .None }
+    let .Some(final_status) = decode_opt_status(v, "final") else { return .None }
+    let candidates = match v.get_view("candidates") {
+        .Some(c) if c.is_object() => StateCandidates {
+            hook: decode_opt_status(c, "hook"),
+            event: decode_opt_status(c, "event"),
+            scrape: decode_opt_status(c, "scrape"),
+        },
+        _ => StateCandidates { hook: .None, event: .None, scrape: .None },
+    }
+    let winner: DecisionWinner = match fleet.json.get_str(v, "winner") {
+        .Some(w) => DecisionWinner.from_wire(w) ?? .Default,
+        .None => .Default,
+    }
+    .Some(StateDecision {
+        final_status,
+        candidates,
+        hook_ts: fleet.json.get_i64(v, "hookTs") ?? 0i64,
+        event_ts: fleet.json.get_i64(v, "eventTs"),
+        now: fleet.json.get_i64(v, "now") ?? 0i64,
+        winner,
+        reason: fleet.json.get_str(v, "reason") ?? "",
+        working_timeout_fired: fleet.json.get_bool(v, "workingTimeoutFired") ?? false,
+        scrape_rule_id: fleet.json.get_str(v, "scrapeRuleId"),
+    })
+}
+
+pub fn decode_agent_state_val(v: view std.json.Value) -> Option<AgentState> {
+    if !v.is_object() { return .None }
+    let .Some(pane_id) = fleet.json.get_str(v, "paneId") else { return .None }
+    let .Some(session) = fleet.json.get_str(v, "session") else { return .None }
+    let .Some(window) = fleet.json.get_str(v, "window") else { return .None }
+    let .Some(agent_type) = fleet.json.get_str(v, "agentType") else { return .None }
+    let .Some(status_str) = fleet.json.get_str(v, "status") else { return .None }
+    let .Some(status) = AgentStatus.from_wire(status_str) else { return .None }
+
+    let ports: Vec<u64> = []
+    if v.get_view("ports") is .Some(pa) && pa.is_array() {
+        for i in 0u64..pa.len() {
+            if pa.at_view(i) is .Some(el) {
+                if el.as_u64() is .Some(p) { ports.push(p) }
+            }
+        }
+    }
+
+    let git: Option<GitMetadata> = match v.get_view("git") {
+        .Some(gv) if gv.is_object() => decode_git_metadata_val(gv),
+        _ => .None,
+    }
+    let decision: Option<StateDecision> = match v.get_view("decision") {
+        .Some(dv) if dv.is_object() => decode_decision_val(dv),
+        _ => .None,
+    }
+    let tracking: Option<TrackingKind> = match fleet.json.get_str(v, "tracking") {
+        .Some(tr) => TrackingKind.from_wire(tr),
+        .None => .None,
+    }
+
+    .Some(AgentState {
+        pane_num: fleet.json.get_u64(v, "paneNum") ?? 0u64,
+        pane_id,
+        pane_pid: fleet.json.get_u64(v, "panePid"),
+        session,
+        window,
+        window_id: fleet.json.get_str(v, "windowId") ?? "",
+        pane_left: fleet.json.get_u64(v, "paneLeft"),
+        pane_top: fleet.json.get_u64(v, "paneTop"),
+        claude_name: fleet.json.get_str(v, "claudeName"),
+        agent_name: fleet.json.get_str(v, "agentName"),
+        custom_name: fleet.json.get_str(v, "customName"),
+        status,
+        tool: fleet.json.get_str(v, "tool"),
+        project: fleet.json.get_str(v, "project"),
+        branch: fleet.json.get_str(v, "branch"),
+        git,
+        ports: move ports,
+        ts: fleet.json.get_i64(v, "ts") ?? 0i64,
+        agent_type,
+        tracking,
+        pane_title: fleet.json.get_str(v, "paneTitle"),
+        decision,
+    })
+}
+
+pub struct SnapshotCacheState {
+    priv last_write_ms: i64 = 0i64,
+    priv has_written: bool = false,
+}
+
+pub fn SnapshotCacheState.new() -> SnapshotCacheState {
+    SnapshotCacheState {}
+}
+
+pub fn SnapshotCacheState.write_at(
+    mut sc: SnapshotCacheState,
+    states: [AgentState],
+    now_ms: i64,
+) needs { std.sys.Env, std.sys.Fs } {
+    if sc.has_written && now_ms >= sc.last_write_ms && (now_ms - sc.last_write_ms) < SNAPSHOT_WRITE_INTERVAL_MS {
+        return
+    }
+    if !ensure_private_cache_dir() { return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", SNAPSHOT_CACHE_VERSION)
+    w.field_i64("writtenAt", now_ms)
+    w.key("states")
+    w.begin_array()
+    for s in states {
+        write_agent_state_json(mut w, s)
+    }
+    w.end_array()
+    w.end_object()
+    let payload = w.finish()
+    let path = snapshot_cache_file_path()
+    let ok = try {
+        write_file_atomic(path, payload)?
+        true
+    } catch {
+        _ => false
+    }
+    if ok {
+        sc.last_write_ms = now_ms
+        sc.has_written = true
+    }
+}
+
+pub fn read_fresh_agent_snapshot(max_age_secs: i64) -> Option<Vec<AgentState>>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    if !ensure_private_cache_dir() { return .None }
+    let path = snapshot_cache_file_path()
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return .None }
+    if st.kind != .File { return .None }
+    let now_ns = std.sys.Clock.wall().ns
+    let age_ns = now_ns - st.modified.ns
+    if age_ns > max_age_secs * 1_000_000_000i64 { return .None }
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let .Some(parsed) = fleet.json.parse(raw) else { return .None }
+    if !parsed.is_object() { return .None }
+    if fleet.json.get_u64(parsed, "version") != .Some(SNAPSHOT_CACHE_VERSION) { return .None }
+    let .Some(arr) = parsed.get_view("states") else { return .None }
+    if !arr.is_array() { return .None }
+    let out: Vec<AgentState> = []
+    for i in 0u64..arr.len() {
+        let .Some(el) = arr.at_view(i) else { return .None }
+        let .Some(state) = decode_agent_state_val(el) else { return .None }
+        out.push(move state)
+    }
+    .Some(move out)
+}

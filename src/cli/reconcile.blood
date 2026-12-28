@@ -1,0 +1,84 @@
+namespace fleet.cli
+
+pub fn run_reconcile(dry_run: bool, verbose: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    let dirs = fleet.agents.load_agent_dirs()
+    let removed: u64 = 0u64
+    let fixed: u64 = 0u64
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let live = fleet.state.live_pane_set(fleet.tmux.list_panes_result())
+
+    for dir in dirs {
+        if !(std.sys.Fs.exists(dir.status_dir) ?? false) { continue }
+        let entries = try { std.sys.Fs.list(dir.status_dir)? } catch { _ => continue }
+        for entry in entries {
+            if !entry.name.ends_with(".status") { continue }
+            let path = std.path.join(dir.status_dir, entry.name)
+            let content = try { std.sys.Fs.read_text(path)? } catch { _ => continue }
+            let .Some(status) = fleet.state.parse_status_file(content) else {
+                if verbose {
+                    let msg = "SKIP: $path (corrupt or incomplete status)\n"
+                    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+                }
+                continue
+            }
+
+            if !status.pane.is_empty() {
+                let presence = fleet.state.classify_pane(status.pane, live)
+                if presence == .Unknown {
+                    if verbose {
+                        let msg = "SKIP: $path (pane ${status.pane} presence unknown — tmux unreachable)\n"
+                        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+                    }
+                    continue
+                }
+                if fleet.state.is_deletable(presence) {
+                    let confirmed = fleet.state.classify_pane(
+                        status.pane,
+                        fleet.state.live_pane_set(fleet.tmux.list_panes_result()),
+                    )
+                    if !fleet.state.is_deletable(confirmed) {
+                        if verbose {
+                            let msg = "SKIP: $path (pane ${status.pane} absence was not confirmed)\n"
+                            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+                        }
+                        continue
+                    }
+                    if verbose {
+                        let msg = "ORPHAN: $path (pane ${status.pane} dead)\n"
+                        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+                    }
+                    if !dry_run {
+                        let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+                    }
+                    removed += 1u64
+                    continue
+                }
+            }
+
+            if status.state == "working" && status.ts > 0i64 {
+                let age = now - status.ts
+                if age >= 180i64 {
+                    if verbose {
+                        let msg = "STALE: $path (working for ${age}s)\n"
+                        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+                    }
+                    if !dry_run {
+                        if fleet.json.parse(content) is .Some(obj) {
+                            if fleet.json.update_object(obj, [("state", std.json.Value.Str { value: "idle" })]) is .Some(updated) {
+                                let _ = try { fleet.state.write_file_atomic(path, "${updated.encode()}\n")? } catch { _ => () }
+                            }
+                        }
+                    }
+                    fixed += 1u64
+                }
+            }
+        }
+    }
+
+    let prefix = if dry_run { "[dry-run] " } else { "" }
+    let summary = "${prefix}Reconcile complete: $removed orphans removed, $fixed stale fixed\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(summary).view_of())? } catch { _ => () }
+    0u8
+}

@@ -4,13 +4,15 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { visibleLength } from '../src/terminal/ansi.ts';
+
+const ANSI_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])/g;
+const visibleLength = (s: string) => s.replace(ANSI_RE, '').length;
 
 const available = ['tmux', 'python3'].every(
   (bin) => Bun.spawnSync(['which', bin], { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0,
 );
 const suite = available ? describe : describe.skip;
-const entry = resolve(import.meta.dir, '../index.ts');
+const defaultBin = resolve(import.meta.dir, '../dist/fleet');
 const attachments: Bun.Subprocess[] = [];
 let root = '';
 let socket = '';
@@ -68,7 +70,7 @@ os.waitpid(pid, 0)
 }
 function openSidebar(from: string): void {
   const pid = tm('display-message', '-p', '#{pid}');
-  const command = process.env.FLEET_TEST_BIN ? [process.env.FLEET_TEST_BIN] : [process.execPath, entry];
+  const command = [process.env.FLEET_TEST_BIN ?? defaultBin];
   const proc = Bun.spawnSync([...command, 'sidebar', '--from', from, '--client', client], {
     env: { ...process.env, TMUX: `${socket},${pid},0`, XDG_CONFIG_HOME: config, TMPDIR: root },
     stdout: 'pipe',

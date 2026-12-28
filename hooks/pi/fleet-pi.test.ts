@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, jest, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import piDefault, {
+import {
   buildPiStatusLine,
   fleetNotifyMessage,
   fleetPiLabel,
@@ -10,8 +10,41 @@ import piDefault, {
   piPromptState,
   tmuxLiteral,
 } from './fleet-pi.ts';
-import { parseStatusFile } from '../../src/state/hooks.ts';
-import type { JsonValue } from '../../src/json.ts';
+import piDefault from './fleet-pi.ts';
+
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+interface ParsedStatus {
+  state: string;
+  pane: string;
+  session: string;
+  tool: string;
+  name: string | null;
+  ts: number;
+  tmux_pid?: number;
+}
+
+function parseStatusFile(content: string): ParsedStatus | null {
+  try {
+    const raw = JSON.parse(content.trim()) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (typeof raw.state !== 'string' || typeof raw.pane !== 'string' || typeof raw.session !== 'string') return null;
+    const out: ParsedStatus = {
+      state: raw.state,
+      pane: raw.pane,
+      session: raw.session,
+      tool: typeof raw.tool === 'string' ? raw.tool : '',
+      name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : null,
+      ts: typeof raw.ts === 'number' && Number.isFinite(raw.ts) ? raw.ts : 0,
+    };
+    if (typeof raw.tmux_pid === 'number' && Number.isFinite(raw.tmux_pid)) {
+      out.tmux_pid = raw.tmux_pid;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 // Handlers the extension registers, captured by the mock pi below so tests can
 // fire them. Event payloads are JSON-shaped (pi serializes tool args as JSON).

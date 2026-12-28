@@ -1,0 +1,108 @@
+namespace fleet.state
+
+pub const SCRAPE_LINES: u64 = 50u64
+
+pub fn detect_from_pane_content(lines: [str], manifest: DetectionManifest) -> DetectResult {
+    let start = if lines.len() > manifest.lines_from_bottom {
+        lines.len() - manifest.lines_from_bottom
+    } else {
+        0u64
+    }
+    let tail: Vec<str> = []
+    for i in start..lines.len() {
+        tail.push(lines[i].clone())
+    }
+    let bottom_text = fleet.terminal.strip_ansi(std.text.join(tail, "\n"))
+
+    for rule in manifest.rules {
+        if rule_matches(rule, bottom_text) {
+            return DetectResult {
+                status: .Some(rule.state.to_status()),
+                rule_id: .Some(rule.id.clone()),
+            }
+        }
+    }
+
+    // Prompt-marker fallback scans the FULL captured buffer.
+    if !manifest.prompt_marker.is_empty() {
+        let i = lines.len()
+        while i > 0u64 {
+            i -= 1u64
+            if lines[i].contains(manifest.prompt_marker) {
+                return DetectResult {
+                    status: .Some(.Idle),
+                    rule_id: .Some(PROMPT_MARKER_RULE_ID),
+                }
+            }
+        }
+    }
+
+    DetectResult { status: .None, rule_id: .None }
+}
+
+pub fn detect_from_title(title: str, manifest: DetectionManifest) -> DetectResult {
+    for rule in manifest.title_rules {
+        if rule_matches(rule, title) {
+            return DetectResult {
+                status: .Some(rule.state.to_status()),
+                rule_id: .Some(rule.id.clone()),
+            }
+        }
+    }
+    DetectResult { status: .None, rule_id: .None }
+}
+
+pub fn refine_title_with_screen(agent: str, title: DetectResult, screen: DetectResult) -> DetectResult {
+    if agent == "codex"
+        && title.rule_id == .Some("permit.title-action-required")
+        && screen.status == .Some(.Question)
+        && (match screen.rule_id {
+            .Some(rid) => rid.starts_with("question."),
+            .None => false,
+        })
+    {
+        return screen.clone()
+    }
+    title.clone()
+}
+
+pub fn capture_pane_lines(pane_id: str) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    try { fleet.tmux.capture_pane(pane_id, SCRAPE_LINES)? } catch { _ => [] }
+}
+
+pub fn capture_pane_lines_via(mut client: fleet.tmux.TmuxControlClient, pane_id: str) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { fleet.tmux.TmuxControlError }
+{
+    fleet.tmux.capture_pane_via(mut client, pane_id, SCRAPE_LINES, true)?
+}
+
+pub fn scrape_pane(pane_id: str, agent: str) -> Option<AgentStatus> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let lines = capture_pane_lines(pane_id)
+    if lines.is_empty() { return .None }
+    let manifest = load_detection_manifest(agent)
+    detect_from_pane_content(lines.view_of(), manifest).status
+}
+
+@derive(Eq, Show)
+pub struct ScrapeDetail {
+    pub result: DetectResult,
+    pub snapshot: Vec<str>,
+}
+
+pub fn scrape_pane_detailed(pane_id: str, manifest: DetectionManifest) -> Option<ScrapeDetail>
+    needs { std.sys.Env, std.sys.Process }
+{
+    let lines = try { fleet.tmux.capture_pane(pane_id, SCRAPE_LINES)? } catch { _ => return .None }
+    let result = detect_from_pane_content(lines.view_of(), manifest)
+    let start = if lines.len() > manifest.lines_from_bottom {
+        lines.len() - manifest.lines_from_bottom
+    } else {
+        0u64
+    }
+    let snapshot: Vec<str> = []
+    for i in start..lines.len() {
+        snapshot.push(lines[i].clone())
+    }
+    .Some(ScrapeDetail { result, snapshot: move snapshot })
+}

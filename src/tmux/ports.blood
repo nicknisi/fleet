@@ -1,0 +1,64 @@
+namespace fleet.tmux
+
+@derive(Eq, Show)
+pub struct PanePort {
+    pub pane_id: str,
+    pub port: u64,
+}
+
+priv fn parse_trailing_port(line: str) -> Option<u64> {
+    let colon: Option<u64> = .None
+    for i in 0u64..line.len() {
+        if line.byte(i) == 0x3au8 {
+            colon = .Some(i)
+        }
+    }
+    let .Some(idx) = colon else { return .None }
+    let tail = line[(idx + 1u64)..line.len()]
+    if tail.is_empty() { return .None }
+    for i in 0u64..tail.len() {
+        let b = tail.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+    }
+    try { Option.Some(std.num.parse_u64(tail)?) } catch { _ => .None }
+}
+
+pub fn parse_lsof_ports(
+    stdout: str,
+    pane_pids: Map<u64, str>,
+    ppid_by_pid: Map<u64, u64>,
+) -> Vec<PanePort> {
+    let results: Vec<PanePort> = []
+    let current_pid: u64 = 0u64
+    for line in stdout.split("\n") {
+        if line.starts_with("p") && line.len() > 1u64 {
+            current_pid = std.num.parse_u64(line[1u64..line.len()]) ?? 0u64
+        } else if line.starts_with("n") && current_pid > 0u64 {
+            if parse_trailing_port(line) is .Some(port) && port >= 1024u64 {
+                if fleet.agents.walk_to_pane(current_pid, ppid_by_pid, pane_pids) is .Some(pane_id) {
+                    results.push(PanePort { pane_id, port })
+                }
+            }
+        }
+    }
+    results
+}
+
+pub fn detect_ports(pane_pids: Map<u64, str>, ppid_by_pid: Map<u64, u64>) -> Vec<PanePort>
+    needs { std.sys.Process }
+{
+    if pane_pids.len() == 0u64 { return [] }
+    let cmd = std.sys.Command {
+        program: "lsof",
+        args: ["-iTCP", "-sTCP:LISTEN", "-n", "-P", "-F", "pn"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 0u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return [] }
+    match out.status {
+        .Code { code } if code == 0u8 => parse_lsof_ports(out.stdout, pane_pids, ppid_by_pid),
+        _ => [],
+    }
+}

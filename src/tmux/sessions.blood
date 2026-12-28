@@ -1,0 +1,209 @@
+namespace fleet.tmux
+
+@derive(Eq, Show)
+pub struct PaneInfo {
+    pub pane_id: str,
+    pub pane_num: u64,
+    pub session_name: str,
+    pub window_name: str,
+    pub window_id: str,
+    pub window_index: u64,
+    pub current_path: str,
+    pub pane_pid: u64,
+    pub tmux_pid: Option<u64> = .None,
+    pub focused: bool,
+    pub pane_left: u64,
+    pub pane_top: u64,
+    pub pane_title: str,
+}
+
+pub const PANE_FORMAT: str = "#{pane_id}\t#{session_name}\t#{window_name}\t#{window_id}\t#{window_index}\t#{pane_current_path}\t#{pane_pid}\t#{pane_active}\t#{window_active}\t#{session_attached}\t#{pane_left}\t#{pane_top}\t#{pid}\t#{pane_title}"
+
+@derive(Eq, Show)
+pub struct ListPanesResult {
+    pub ok: bool,
+    pub panes: Vec<PaneInfo>,
+}
+
+priv fn parse_pane_num(pane_id: str) -> u64 {
+    let stripped = if pane_id.starts_with("%") { pane_id[1u64..pane_id.len()] } else { pane_id }
+    std.num.parse_u64(stripped) ?? 0u64
+}
+
+pub fn parse_panes_output(stdout: str) -> Vec<PaneInfo> {
+    let panes: Vec<PaneInfo> = []
+    for line in stdout.split("\n") {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 14u64 { continue }
+        let pane_id = parts[0u64].clone()
+        let session_name = parts[1u64].clone()
+        let window_name = parts[2u64].clone()
+        let window_id = parts[3u64].clone()
+        let window_index = std.num.parse_u64(parts[4u64]) ?? 0u64
+        let current_path = parts[5u64].clone()
+        let pane_pid = std.num.parse_u64(parts[6u64]) ?? 0u64
+        let attached = std.num.parse_u64(parts[9u64]) ?? 0u64
+        let focused = parts[7u64] == "1" && parts[8u64] == "1" && attached > 0u64
+        let pane_left = std.num.parse_u64(parts[10u64]) ?? 0u64
+        let pane_top = std.num.parse_u64(parts[11u64]) ?? 0u64
+        let tmux_pid: Option<u64> = try { Option.Some(std.num.parse_u64(parts[12u64])?) } catch { _ => .None }
+
+        let title_parts: Vec<str> = []
+        for i in 13u64..parts.len() {
+            title_parts.push(parts[i].clone())
+        }
+        let pane_title = std.text.join(title_parts, "\t")
+
+        panes.push(PaneInfo {
+            pane_num: parse_pane_num(pane_id),
+            pane_id: move pane_id,
+            session_name: move session_name,
+            window_name: move window_name,
+            window_id: move window_id,
+            window_index,
+            current_path: move current_path,
+            pane_pid,
+            tmux_pid,
+            focused,
+            pane_left,
+            pane_top,
+            pane_title: move pane_title,
+        })
+    }
+    panes
+}
+
+pub fn list_panes_args() -> Vec<str> {
+    ["list-panes", "-a", "-F", PANE_FORMAT]
+}
+
+pub fn list_panes_command() -> str {
+    "list-panes -a -F '$PANE_FORMAT'"
+}
+
+pub fn list_panes_result() -> ListPanesResult needs { std.sys.Env, std.sys.Process } {
+    let args = list_panes_args()
+    let result = tmux(args.view_of())
+    if result.exit_code != 0i32 {
+        return ListPanesResult { ok: false, panes: [] }
+    }
+    ListPanesResult { ok: true, panes: parse_panes_output(result.stdout) }
+}
+
+pub fn list_panes() -> Vec<PaneInfo> needs { std.sys.Env, std.sys.Process } {
+    list_panes_result().panes
+}
+
+priv fn trim_trailing_ws(line: str) -> str {
+    let end = line.len()
+    while end > 0u64 {
+        let b = line.byte(end - 1u64)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0du8 || b == 0x0bu8 || b == 0x0cu8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == line.len() { line.clone() } else { line[0u64..end].clone() }
+}
+
+pub fn process_capture_output(output: str, max_lines: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for raw in output.split("\n") {
+        lines.push(trim_trailing_ws(raw))
+    }
+    while !lines.is_empty() && lines[lines.len() - 1u64].is_empty() {
+        let _ = try { lines.pop()? } catch { _ => "" }
+    }
+    if lines.len() <= max_lines { return lines }
+    let start = lines.len() - max_lines
+    let out: Vec<str> = []
+    for i in start..lines.len() {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+pub fn capture_pane(pane_id: str, max_lines: u64) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
+    let output = tmux_or_throw(["capture-pane", "-e", "-p", "-t", pane_id.clone()], "capture-pane failed")?
+    process_capture_output(output, max_lines)
+}
+
+pub fn pane_cursor_visible(pane_id: str) -> bool needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
+    let flag = tmux_or_throw(
+        ["display-message", "-p", "-t", pane_id.clone(), "#{cursor_flag}"],
+        "Cannot read question focus",
+    )?.trim()
+    if flag != "0" && flag != "1" {
+        fail TmuxError { message: "Question focus unavailable" }
+    }
+    flag == "1"
+}
+
+@derive(Eq, Show)
+pub struct AlignedCapture {
+    pub lines: Vec<str>,
+    pub dropped_top: u64,
+}
+
+pub fn process_capture_aligned(output: str, max_lines: u64, caret_row: Option<u64>) -> AlignedCapture {
+    let lines: Vec<str> = []
+    for raw in output.split("\n") {
+        lines.push(trim_trailing_ws(raw))
+    }
+    if output.ends_with("\n") && !lines.is_empty() {
+        let _ = try { lines.pop()? } catch { _ => "" }
+    }
+    let floor_end: u64 = match caret_row {
+        .Some(r) => r + 1u64,
+        .None => 0u64,
+    }
+    let end = lines.len()
+    while end > floor_end && lines[end - 1u64].is_empty() {
+        end -= 1u64
+    }
+    let dropped_top: u64 = if end > max_lines { end - max_lines } else { 0u64 }
+    if caret_row is .Some(cr) && cr < dropped_top {
+        let quarter = max_lines / 4u64
+        dropped_top = if cr > quarter { cr - quarter } else { 0u64 }
+    }
+    let limit = std.num.min(end, dropped_top + max_lines)
+    let out: Vec<str> = []
+    for i in dropped_top..limit {
+        out.push(lines[i].clone())
+    }
+    AlignedCapture { lines: move out, dropped_top }
+}
+
+pub fn capture_pane_plain(pane_id: str, max_lines: u64) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let .Some(output) = tmux_or_null(["capture-pane", "-p", "-t", pane_id.clone()]) else { return [] }
+    process_capture_output(output, max_lines)
+}
+
+pub fn current_session_name() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    tmux_or_null(["display-message", "-p", "#S"])
+}
+
+pub fn current_pane_id() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    tmux_or_null(["display-message", "-p", "#{pane_id}"])
+}
+
+pub fn switch_client(target: str, client: Option<str>) needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
+    let args: Vec<str> = ["switch-client"]
+    if client is .Some(c) && !c.is_empty() {
+        args.push("-c")
+        args.push(c.clone())
+    }
+    args.push("-t")
+    args.push(target.clone())
+    let _ = tmux_or_throw(args.view_of(), "switch-client failed for '$target'")?
+}
+
+pub fn kill_pane(pane_id: str) needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
+    let _ = tmux_or_throw(["kill-pane", "-t", pane_id.clone()], "kill-pane failed for '$pane_id'")?
+}
+
+pub fn display_message(msg: str, duration_ms: u64) needs { std.sys.Env, std.sys.Process } {
+    let _ = tmux(["display-message", "-d", "$duration_ms", msg.clone()])
+}

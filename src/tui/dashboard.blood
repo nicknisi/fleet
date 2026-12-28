@@ -1,0 +1,181 @@
+namespace fleet.tui
+
+priv const BOX_H: str = "─"
+
+priv fn fleet_logo(c: fleet.terminal.ColorConfig) -> str {
+    "${c.permit()}f${c.question()}l${c.done()}e${c.busy()}e${c.idle()}t${c.reset()}"
+}
+
+pub fn pane_title() -> str {
+    fleet.state.FLEET_PANE_TITLE
+}
+
+pub fn render_header(app: TuiApp, cols: u64, c: fleet.terminal.ColorConfig) -> Vec<str> {
+    let s = app.summary()
+    let shells = app.shell_count()
+    let agent_count = if s.total >= shells { s.total - shells } else { 0u64 }
+    let active_sum = s.permit + s.question + s.done + s.busy
+    let idle = if agent_count >= active_sum { agent_count - active_sum } else { 0u64 }
+    let needs_you = s.permit + s.question
+
+    if pick_layout(cols) == .Cards {
+        let counts = "${c.permit()}⚠ $needs_you${c.reset()}  ${c.done()}● ${s.done}${c.reset()}  ${state_icon(.Busy, app.spinner_frame, c)} ${s.busy}  ${c.idle()}○ $idle${c.reset()}"
+        return [fleet.terminal.truncate_ansi(" ${c.bold()}fleet${c.reset()}   $counts", cols)]
+    }
+
+    let badges: Vec<str> = []
+    if needs_you > 0u64 { badges.push("${c.permit()}${c.bold()}$needs_you need you${c.reset()}") }
+    if s.busy > 0u64 { badges.push("${c.busy()}${s.busy} working${c.reset()}") }
+    if s.done > 0u64 { badges.push("${c.done()}${s.done} ready${c.reset()}") }
+    if idle > 0u64 { badges.push("${c.gray()}$idle idle${c.reset()}") }
+
+    let title = " ${c.bold()}${fleet_logo(c)}${c.reset()} ${c.gray()}$BOX_H $agent_count agents${c.reset()}"
+    let badge_str = if !badges.is_empty() {
+        "  ${std.text.join(badges, " ${c.dim()}·${c.reset()} ")}"
+    } else {
+        ""
+    }
+    [fleet.terminal.truncate_ansi("${c.gray()}┌$BOX_H${c.reset()}$title$badge_str", cols)]
+}
+
+priv fn build_layout_lines(app: TuiApp, cols: u64, now_secs: i64, c: fleet.terminal.ColorConfig) -> LayoutLines {
+    if pick_layout(cols) == .Cards {
+        build_card_lines(app, cols, now_secs, c)
+    } else {
+        build_table_lines(app, cols, now_secs, c)
+    }
+}
+
+priv fn selected_line_index(app: TuiApp, built: LayoutLines) -> u64 {
+    let .Some(sel) = app.selected_state() else { return 0u64 }
+    for i in 0u64..built.states.len() {
+        if built.states[i] is .Some(st) && st.pane_id == sel.pane_id {
+            return i
+        }
+    }
+    0u64
+}
+
+pub fn render_session_list(app: TuiApp, max_rows: u64, cols: u64, now_secs: i64, c: fleet.terminal.ColorConfig) -> Vec<str> {
+    let rows = app.dashboard_rows()
+    if rows.is_empty() {
+        let lines: Vec<str> = [""]
+        if app.tmux_down {
+            lines.push(fleet.terminal.truncate_ansi("${c.permit()}  ⚠ tmux isn't running${c.reset()}", cols))
+            lines.push(fleet.terminal.truncate_ansi("${c.gray()}  fleet reads agents from tmux panes — start tmux, then re-run fleet${c.reset()}", cols))
+        } else if app.hooks_missing {
+            lines.push(fleet.terminal.truncate_ansi("${c.question()}  ? no agent hooks found${c.reset()}", cols))
+            lines.push(fleet.terminal.truncate_ansi("${c.gray()}  run ${c.reset()}fleet install${c.gray()} to wire Claude Code hooks, then ${c.reset()}fleet doctor${c.gray()} to verify${c.reset()}", cols))
+        } else if !app.filter.is_empty() {
+            lines.push(fleet.terminal.truncate_ansi("${c.gray()}  no agents match \"${app.filter}\"${c.reset()}", cols))
+        } else {
+            lines.push(fleet.terminal.truncate_ansi("${c.idle()}  ● all quiet${c.reset()}", cols))
+            lines.push(fleet.terminal.truncate_ansi("${c.gray()}  start claude in any tmux pane and it appears here${c.reset()}", cols))
+        }
+        return lines
+    }
+
+    let built = build_layout_lines(app, cols, now_secs, c)
+    let sel_idx = selected_line_index(app, built)
+    window_lines(built, sel_idx, max_rows, c).lines
+}
+
+pub fn state_at_line(
+    app: TuiApp,
+    line_idx: u64,
+    max_rows: u64,
+    cols: u64,
+    now_secs: i64,
+    c: fleet.terminal.ColorConfig,
+) -> Option<fleet.state.AgentState> {
+    let built = build_layout_lines(app, cols, now_secs, c)
+    let sel_idx = selected_line_index(app, built)
+    let windowed = window_lines(built, sel_idx, max_rows, c)
+    if line_idx < windowed.states.len() {
+        windowed.states[line_idx].clone()
+    } else {
+        .None
+    }
+}
+
+pub fn render_footer(app: TuiApp, cols: u64, c: fleet.terminal.ColorConfig) -> Vec<str> {
+    if app.mode == .Send || app.mode == .Rename || app.mode == .ConfirmKill {
+        let confirm = if app.mode == .ConfirmKill {
+            "${chip("y", c)} confirm"
+        } else if app.mode == .Send {
+            "${chip("Enter", c)} send"
+        } else {
+            "${chip("Enter", c)} save"
+        }
+        return [fleet.terminal.truncate_ansi("$confirm  ${chip("Esc", c)} cancel", cols)]
+    }
+    if app.mode == .Passthrough {
+        let target = match app.action_target {
+            .Some(t) => t.pane_id.clone(),
+            .None => "?",
+        }
+        return [fleet.terminal.truncate_ansi("${c.cyan()}LIVE → $target${c.reset()}  ${chip("Esc", c)} exit", cols)]
+    }
+    if app.mode == .Answer {
+        let target = match app.action_target {
+            .Some(t) => t.pane_id.clone(),
+            .None => "?",
+        }
+        return [fleet.terminal.truncate_ansi(
+            "${c.cyan()}ANSWER → $target${c.reset()}  ${chip("Esc", c)} back, question stays open  ${c.gray()}returns when answered${c.reset()}",
+            cols,
+        )]
+    }
+    if app.filtering || !app.filter.is_empty() {
+        let hint = " ${chip("Esc", c)} clear"
+        let cursor = if app.filtering { "█" } else { "" }
+        let query = "${c.cyan()}/${app.filter}${c.reset()}$cursor"
+        let qmax = if cols > 13u64 { cols - 13u64 } else { 1u64 }
+        return [fleet.terminal.truncate_ansi("${fleet.terminal.truncate_ansi(query, qmax)}$hint", cols)]
+    }
+    if pick_layout(cols) == .Cards {
+        return [" ${c.gray()}? help${c.reset()}"]
+    }
+
+    let lines: Vec<str> = []
+    let legend = "${c.permit()}⚠ ${c.gray()}waiting${c.reset()}  ${c.question()}? ${c.gray()}asking${c.reset()}  ${c.busy()}⠋ ${c.gray()}working${c.reset()}  ${c.done()}● ${c.gray()}ready${c.reset()}  ${c.idle()}○ ${c.gray()}idle${c.reset()}"
+    lines.push(fleet.terminal.truncate_ansi("${c.gray()}$BOX_H${c.reset()} $legend", cols))
+
+    let selected = app.selected_state()
+    let s_label = match selected {
+        .Some(st) if answers_question_in_place(st) => "answer",
+        _ => "send",
+    }
+
+    if app.mode == .Preview {
+        let hints: Vec<str> = [
+            "${chip("↑↓", c)} ${c.gray()}nav${c.reset()}",
+            "${chip("i", c)} ${c.gray()}passthrough${c.reset()}",
+        ]
+        if selected is .Some(st) && st.status == .Permit {
+            hints.push("${chip("y", c)} ${c.gray()}approve${c.reset()}")
+            hints.push("${chip("n", c)} ${c.gray()}deny${c.reset()}")
+        } else {
+            hints.push("${chip("s", c)} ${c.gray()}$s_label${c.reset()}")
+            hints.push("${chip("n", c)} ${c.gray()}next${c.reset()}")
+        }
+        hints.push("${chip("p", c)} ${c.gray()}close${c.reset()}")
+        hints.push("${chip("?", c)} ${c.gray()}help${c.reset()}")
+        lines.push(fleet.terminal.truncate_ansi("${c.gray()}$BOX_H${c.reset()} ${std.text.join(hints, "  ")}", cols))
+    } else {
+        let hints: Vec<str> = [
+            "${chip("↑↓", c)} ${c.gray()}nav${c.reset()}",
+            "${chip("⏎", c)} ${c.gray()}switch${c.reset()}",
+            "${chip("/", c)} ${c.gray()}filter${c.reset()}",
+            "${chip("p", c)} ${c.gray()}preview${c.reset()}",
+            "${chip("s", c)} ${c.gray()}$s_label${c.reset()}",
+            "${chip("n", c)} ${c.gray()}next${c.reset()}",
+            "${chip("x", c)} ${c.gray()}kill${c.reset()}",
+            "${chip("d", c)} ${c.gray()}why${c.reset()}",
+            "${chip("?", c)} ${c.gray()}help${c.reset()}",
+        ]
+        lines.push(fleet.terminal.truncate_ansi("${c.gray()}$BOX_H${c.reset()} ${std.text.join(hints, "  ")}", cols))
+    }
+
+    lines
+}

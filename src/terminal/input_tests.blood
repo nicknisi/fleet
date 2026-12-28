@@ -1,0 +1,32 @@
+namespace fleet.terminal
+
+test "parse_key_events parses coalesced keys, arrows, ctrl, and UTF-8" {
+    let evs = parse_key_events(b"ab\x1b[A\x1b[B\r\x7f\t\x03\x1b")
+    assert evs.len() == 9u64
+    assert evs[0u64] == KeyEvent.Char { ch: "a" }
+    assert evs[1u64] == KeyEvent.Char { ch: "b" }
+    assert evs[2u64] == KeyEvent.Arrow { dir: .Up }
+    assert evs[3u64] == KeyEvent.Arrow { dir: .Down }
+    assert evs[4u64] == KeyEvent.Enter
+    assert evs[5u64] == KeyEvent.Backspace
+    assert evs[6u64] == KeyEvent.Tab
+    assert evs[7u64] == KeyEvent.Ctrl { ch: "c" }
+    assert evs[8u64] == KeyEvent.Escape
+
+    // LF (0x0A) is Ctrl-J, BS (0x08) is Ctrl-H
+    let lf = parse_key_events(b"\n")
+    assert lf.len() == 1u64 && lf[0u64] == KeyEvent.Ctrl { ch: "j" }
+    let bs = parse_key_events(b"\x08")
+    assert bs.len() == 1u64 && bs[0u64] == KeyEvent.Ctrl { ch: "h" }
+
+    // Unknown CSI consumes full sequence
+    let csi = parse_key_events(b"\x1b[1;5Aq")
+    assert csi.len() == 2u64
+    assert csi[0u64] == KeyEvent.Unknown
+    assert csi[1u64] == KeyEvent.Char { ch: "q" }
+
+    // UTF-8 multi-byte
+    let utf = parse_key_events(std.bytes.of_str("🔒").view_of())
+    assert utf.len() == 1u64
+    assert utf[0u64] == KeyEvent.Char { ch: "🔒" }
+}

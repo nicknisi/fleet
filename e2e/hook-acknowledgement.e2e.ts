@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ACK_ALL_RANGE } from '../src/state/types.ts';
 import { privateTmux } from './private-tmux.ts';
+
+const ACK_ALL_RANGE = '__ack_all__';
 
 test.each(['pane', 'all'])(
   'acknowledging %s changes only the selected live hook',

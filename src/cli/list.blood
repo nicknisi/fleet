@@ -1,0 +1,65 @@
+namespace fleet.cli
+
+priv fn safe_terminal_text(value: str) -> str {
+    let stripped = fleet.terminal.strip_ansi(value)
+    let out = std.bytes.Bytes.with_capacity(stripped.len())
+    for c in stripped.chars() {
+        if c < 32u32 || (c >= 127u32 && c <= 159u32) {
+            out.push_byte(0x20u8)
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pad_right_chars(s: str, width: u64) -> str {
+    let n = std.text.char_count(s)
+    if n >= width { return s.clone() }
+    let pad = width - n
+    let out = std.bytes.Bytes.with_capacity(s.len() + pad)
+    out.push_str(s)
+    for _ in 0u64..pad {
+        out.push_byte(0x20u8)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn render_human_list(agents: [fleet.state.AgentState], outcome: Outcome) -> str {
+    if agents.is_empty() {
+        return if outcome == .TmuxUnavailable { "tmux unavailable" } else { "No agents found" }
+    }
+    let sorted: Vec<fleet.state.AgentState> = []
+    for a in agents { sorted.push(a.clone()) }
+    sorted.sort_by { a, b => fleet.state.compare_status(a.status, b.status) }
+    let lines: Vec<str> = []
+    for s in sorted {
+        let d = fleet.state.status_display(s.status)
+        let name = safe_terminal_text(fleet.state.display_name(s))
+        let loc = safe_terminal_text(fleet.state.session_label(s))
+        lines.push("${d.icon} ${pad_right_chars(d.label, 8u64)} ${pad_right_chars(s.pane_id, 6u64)} ${pad_right_chars(name, 24u64)} $loc")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn run_list(
+    args: [str],
+    states: [fleet.state.AgentState],
+    tmux_ok: bool,
+    now_ms: i64,
+) -> RunJsonResult {
+    let json = false
+    for a in args {
+        if a == "--json" { json = true }
+    }
+    let agents: Vec<fleet.state.AgentState> = []
+    for s in states {
+        if is_agent(s) { agents.push(s.clone()) }
+    }
+    let outcome = classify_outcome(tmux_ok, agents.len(), false, agents.len())
+    if json {
+        let out = encode_envelope_json(agents.view_of(), agents.view_of(), outcome, .None, now_ms, .None)
+        return RunJsonResult { stdout: out, code: outcome_exit_code(outcome) }
+    }
+    RunJsonResult { stdout: render_human_list(agents.view_of(), outcome), code: EXIT_OK }
+}

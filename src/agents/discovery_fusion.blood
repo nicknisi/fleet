@@ -1,0 +1,66 @@
+namespace fleet.agents
+
+pub struct DoneTracking {
+    pub was_busy: Set<str>,
+    pub done: Set<str>,
+}
+
+pub fn DoneTracking.new() -> DoneTracking {
+    DoneTracking { was_busy: Set.new(), done: Set.new() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiscoveredSignals {
+    pub glyph_working: bool,
+    pub scrape: Option<fleet.state.AgentStatus>,
+    pub title: Option<fleet.state.AgentStatus>,
+    pub focused: bool,
+}
+
+pub fn resolve_discovered_status(
+    pane_id: str,
+    signals: DiscoveredSignals,
+    mut tracking: DoneTracking,
+    now: i64,
+) -> fleet.state.AgentStatus {
+    let visual: Option<fleet.state.AgentStatus> = match signals.title {
+        .Some(t) => .Some(t),
+        .None => signals.scrape,
+    }
+    let base = fleet.state.fuse_discovered_state(signals.glyph_working, visual, now)
+
+    if base is .Permit | .Question | .Busy {
+        let _ = tracking.done.remove(pane_id)
+        let _ = tracking.was_busy.insert(pane_id.clone())
+        return base
+    }
+
+    if tracking.was_busy.contains(pane_id) {
+        let _ = tracking.was_busy.remove(pane_id)
+        if !signals.focused {
+            let _ = tracking.done.insert(pane_id.clone())
+        }
+    }
+    if signals.focused {
+        let _ = tracking.done.remove(pane_id)
+    }
+    if tracking.done.contains(pane_id) { .Done } else { .Idle }
+}
+
+pub fn prune_done_tracking(mut tracking: DoneTracking, live_panes: Set<str>) {
+    let keep_busy: Set<str> = Set.new()
+    for id in tracking.was_busy.items_view() {
+        if live_panes.contains(id) {
+            let _ = keep_busy.insert(id.clone())
+        }
+    }
+    tracking.was_busy = move keep_busy
+
+    let keep_done: Set<str> = Set.new()
+    for id in tracking.done.items_view() {
+        if live_panes.contains(id) {
+            let _ = keep_done.insert(id.clone())
+        }
+    }
+    tracking.done = move keep_done
+}

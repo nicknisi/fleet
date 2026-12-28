@@ -1,0 +1,514 @@
+namespace fleet.state
+
+@derive(Copy, Eq, Show)
+pub enum RuleState {
+    Permit,
+    Question,
+    Busy,
+    Idle,
+}
+
+pub fn RuleState.to_status(rs: RuleState) -> AgentStatus {
+    match rs {
+        .Permit => .Permit,
+        .Question => .Question,
+        .Busy => .Busy,
+        .Idle => .Idle,
+    }
+}
+
+pub fn RuleState.from_str(s: str) -> Option<RuleState> {
+    match s {
+        "PERMIT" => .Some(.Permit),
+        "QUESTION" => .Some(.Question),
+        "BUSY" => .Some(.Busy),
+        "IDLE" => .Some(.Idle),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct DetectionRule {
+    pub id: str,
+    pub pattern: str,
+    pub flags: Option<str> = .None,
+    pub state: RuleState,
+    pub approve_keys: Option<Vec<str>> = .None,
+    pub deny_keys: Option<Vec<str>> = .None,
+}
+
+@derive(Eq, Show)
+pub struct DetectionManifest {
+    pub agent: str,
+    pub lines_from_bottom: u64 = 15u64,
+    pub prompt_marker: str = "",
+    pub rules: Vec<DetectionRule>,
+    pub title_rules: Vec<DetectionRule> = [],
+    pub approve_keys: Option<Vec<str>> = .None,
+    pub deny_keys: Option<Vec<str>> = .None,
+}
+
+pub const DEFAULT_LINES_FROM_BOTTOM: u64 = 15u64
+pub const PROMPT_MARKER_RULE_ID: str = "idle.prompt"
+pub const SUPPORTED_SCHEMA_VERSION: u64 = 1u64
+pub const WORKING_GLYPH_PATTERN: str = "[\\u2800-\\u28FF]"
+priv const WORKING_TITLE_PATTERN: str = "^[\\u2800-\\u28FF] "
+
+priv const MAX_RULE_ID_LENGTH: u64 = 128u64
+priv const MAX_PATTERN_LENGTH: u64 = 1024u64
+
+priv fn hex4_val(s: str, start: u64) -> Option<u32> {
+    if start + 4u64 > s.len() { return .None }
+    let v: u32 = 0u32
+    for i in 0u64..4u64 {
+        let b = s.byte(start + i)
+        let d: u32 = if b >= 0x30u8 && b <= 0x39u8 {
+            (b - 0x30u8).to_u32()
+        } else if b >= 0x61u8 && b <= 0x66u8 {
+            (b - 0x61u8 + 10u8).to_u32()
+        } else if b >= 0x41u8 && b <= 0x46u8 {
+            (b - 0x41u8 + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        v = v * 16u32 + d
+    }
+    .Some(v)
+}
+
+/// Convert JS RegExp `\uXXXX` escapes into `\x{XXXX}` (which pkg/regex parses
+/// natively even inside character classes like `[\x{2800}-\x{28FF}]`).
+priv fn translate_js_regex(pattern: str, flags: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() + 16u64)
+    if flags is .Some(f) {
+        let prefix = std.bytes.Bytes.with_capacity(6u64)
+        for i in 0u64..f.len() {
+            let b = f.byte(i)
+            if b == 0x69u8 || b == 0x6du8 || b == 0x73u8 {
+                prefix.push_byte(b)
+            }
+        }
+        if prefix.len() > 0u64 {
+            out.push_str("(?")
+            out.push_bytes(prefix.view_of())
+            out.push_str(")")
+        }
+    }
+    let n = pattern.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pattern.byte(i) == 0x5cu8 && i + 1u64 < n {
+            let next = pattern.byte(i + 1u64)
+            if next == 0x5cu8 {
+                out.push_byte(0x5cu8)
+                out.push_byte(0x5cu8)
+                i += 2u64
+                continue
+            }
+            if next == 0x75u8 && i + 5u64 < n {
+                if hex4_val(pattern, i + 2u64) is .Some(cp) {
+                    if cp < 0xd800u32 || cp > 0xdfffu32 {
+                        out.push_str("\\x{")
+                        out.push_str_range(pattern, i + 2u64, 4u64)
+                        out.push_byte(0x7du8)
+                        i += 6u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(pattern.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? pattern.clone()
+}
+
+pub fn compile_rule_regex(rule: DetectionRule) -> Option<regex.Matcher> {
+    let translated = translate_js_regex(rule.pattern, rule.flags)
+    try {
+        Option.Some(regex.Matcher.compile(translated, regex.CompileOptions {})?)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn rule_matches(rule: DetectionRule, text: str) -> bool {
+    let .Some(m) = compile_rule_regex(rule) else { return false }
+    m.is_match_bytes_at(std.bytes.of_str(text).view_of(), 0u64)
+}
+
+priv fn has_control_chars(value: str) -> bool {
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn is_safe_flags(flags: str) -> bool {
+    let seen: Set<u8> = Set.new()
+    for i in 0u64..flags.len() {
+        let b = flags.byte(i)
+        // Only i, m, s, u allowed, no duplicates
+        if b != 0x69u8 && b != 0x6du8 && b != 0x73u8 && b != 0x75u8 { return false }
+        if seen.contains(b) { return false }
+        let _ = seen.insert(b)
+    }
+    true
+}
+
+priv fn validate_keys_val(raw: Option<view std.json.Value>) -> Option<Vec<str>> {
+    let .Some(v) = raw else { return .None }
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0u64..v.len() {
+        if v.at_view(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) && !s.is_empty() {
+                out.push(s)
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn dedupe_rules(move rules: Vec<DetectionRule>) -> Vec<DetectionRule> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<DetectionRule> = []
+    for r in move rules {
+        if seen.contains(r.id) { continue }
+        let _ = seen.insert(r.id.clone())
+        out.push(move r)
+    }
+    out
+}
+
+priv fn validate_rules_val(arr: view std.json.Value) -> Vec<DetectionRule> {
+    let rules: Vec<DetectionRule> = []
+    if !arr.is_array() { return rules }
+    for i in 0u64..arr.len() {
+        let .Some(item) = arr.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let .Some(id) = fleet.json.get_str(item, "id") else { continue }
+        let .Some(pattern) = fleet.json.get_str(item, "pattern") else { continue }
+        if id.is_empty() || id.len() > MAX_RULE_ID_LENGTH || has_control_chars(id) || pattern.len() > MAX_PATTERN_LENGTH {
+            continue
+        }
+        let .Some(state_str) = fleet.json.get_str(item, "state") else { continue }
+        let .Some(state) = RuleState.from_str(state_str) else { continue }
+        let flags = fleet.json.get_str(item, "flags")
+        if flags is .Some(f) && !is_safe_flags(f) { continue }
+        let approve_keys = validate_keys_val(item.get_view("approveKeys"))
+        let deny_keys = validate_keys_val(item.get_view("denyKeys"))
+        let candidate = DetectionRule {
+            id,
+            pattern,
+            flags,
+            state,
+            approve_keys,
+            deny_keys,
+        }
+        if compile_rule_regex(candidate).is_none() { continue }
+        rules.push(move candidate)
+    }
+    dedupe_rules(move rules)
+}
+
+priv fn apply_rule_ops(
+    base: [DetectionRule],
+    doc: view std.json.Value,
+    replace_key: str,
+    disable_key: str,
+    append_key: str,
+) -> Vec<DetectionRule> {
+    let rules: Vec<DetectionRule> = []
+    for r in base {
+        rules.push(r.clone())
+    }
+
+    if doc.get_view(replace_key) is .Some(rep_arr) && rep_arr.is_array() {
+        let reps = validate_rules_val(rep_arr)
+        for rep in move reps {
+            let found: Option<u64> = .None
+            for idx in 0u64..rules.len() {
+                if rules[idx].id == rep.id {
+                    found = .Some(idx)
+                    break
+                }
+            }
+            if found is .Some(idx) {
+                let _ = try { let _ = std.Vec.replace(mut rules, idx, move rep)?; () } catch { _ => () }
+            }
+        }
+    }
+
+    if doc.get_view(disable_key) is .Some(dis_arr) && dis_arr.is_array() {
+        let ids: Set<str> = Set.new()
+        for i in 0u64..dis_arr.len() {
+            if dis_arr.at_view(i) is .Some(el) {
+                if el.as_str() is .Some(s) && !s.is_empty() {
+                    let _ = ids.insert(s)
+                }
+            }
+        }
+        let filtered: Vec<DetectionRule> = []
+        for r in move rules {
+            if !ids.contains(r.id) {
+                filtered.push(move r)
+            }
+        }
+        rules = move filtered
+    }
+
+    if doc.get_view(append_key) is .Some(app_arr) && app_arr.is_array() {
+        let extras = validate_rules_val(app_arr)
+        for ex in move extras {
+            rules.push(move ex)
+        }
+    }
+
+    dedupe_rules(move rules)
+}
+
+pub fn claude_manifest() -> DetectionManifest {
+    DetectionManifest {
+        agent: "claude",
+        lines_from_bottom: 15u64,
+        prompt_marker: "❯",
+        rules: [
+            DetectionRule { id: "busy.token-counter-min", pattern: "\\(\\d+m\\s+\\d+s\\s+·.*tokens?\\)", state: .Busy },
+            DetectionRule { id: "busy.token-counter-sec", pattern: "\\(\\d+s\\s+·.*tokens?\\)", state: .Busy },
+            DetectionRule {
+                id: "busy.spinner-elapsed",
+                pattern: "…[ \\t]+\\((?:[^()\\n]*[ \\t]·[ \\t]+)?(?:\\d+h[ \\t]+)?(?:\\d+m[ \\t]+)?\\d+s(?:[ \\t]+·[ \\t][^()\\n]*)?\\)",
+                state: .Busy,
+            },
+            DetectionRule { id: "busy.esc-interrupt", pattern: "esc to interrupt", flags: .Some("i"), state: .Busy },
+            DetectionRule {
+                id: "permit.yn",
+                pattern: "\\[y/n\\]|\\[Y/n\\]",
+                flags: .Some("i"),
+                state: .Permit,
+                approve_keys: .Some(["y"]),
+                deny_keys: .Some(["n"]),
+            },
+            DetectionRule { id: "permit.do-you-want", pattern: "Do you want to (proceed|allow)", state: .Permit },
+            DetectionRule { id: "permit.waiting-for-permission", pattern: "waiting for permission", flags: .Some("i"), state: .Permit },
+            DetectionRule { id: "permit.allow-connection", pattern: "do you want to allow this connection\\?", flags: .Some("i"), state: .Permit },
+            DetectionRule { id: "permit.tab-to-amend", pattern: "tab to amend", flags: .Some("i"), state: .Permit },
+            DetectionRule { id: "permit.ctrl-e-explain", pattern: "ctrl\\+e to explain", flags: .Some("i"), state: .Permit },
+            DetectionRule { id: "permit.dynamic-workflow", pattern: "run a dynamic workflow\\?", flags: .Some("i"), state: .Permit },
+            DetectionRule { id: "question.enter-select", pattern: "Enter to select.*[↑↓]|Esc to cancel", state: .Question },
+            DetectionRule { id: "busy.spinner-glyph", pattern: WORKING_GLYPH_PATTERN, state: .Busy },
+        ],
+        title_rules: [
+            DetectionRule { id: "busy.title-spinner", pattern: WORKING_TITLE_PATTERN, state: .Busy },
+        ],
+        approve_keys: .Some(["1"]),
+        deny_keys: .Some(["Escape"]),
+    }
+}
+
+pub fn codex_manifest() -> DetectionManifest {
+    DetectionManifest {
+        agent: "codex",
+        lines_from_bottom: 15u64,
+        prompt_marker: "❯",
+        rules: [
+            DetectionRule {
+                id: "question.queued-follow-up",
+                pattern: "^[ \\t]*• Queued follow-up inputs[ \\t]*\\n[ \\t]*\\? [1-9]\\d* questions?(?:[ \\t]+·[ \\t]+\\d+[dhms](?:[ \\t]+\\d+[dhms])*)?[ \\t]*\\n[ \\t]*shift[ \\t]*\\+[ \\t]*← to answer[ \\t]*$",
+                flags: .Some("m"),
+                state: .Question,
+            },
+            DetectionRule {
+                id: "question.submit-answer",
+                pattern: "^[ \\t]*(?:tab to (?:add|edit) notes[ \\t]*\\|[ \\t]*)?enter to submit (?:answer|all)\\b[^\\n]*(?:\\n[ \\t]+[^\\n]*){0,2}\\besc to interrupt[ \\t]*$",
+                flags: .Some("m"),
+                state: .Question,
+            },
+            DetectionRule {
+                id: "question.edit-notes",
+                pattern: "^[ \\t]*tab or esc to [^|\\n]+\\|[ \\t]*(?:\\n[ \\t]+)?enter to submit (?:answer|all)[ \\t]*$",
+                flags: .Some("m"),
+                state: .Question,
+            },
+            DetectionRule {
+                id: "question.async-answer",
+                pattern: "^[ \\t]*enter submit\\s+(?:ctrl[ \\t]*\\+[ \\t]*|\\^)\\] skip\\s+(?:alt[ \\t]*\\+[ \\t]*↓|shift[ \\t]*\\+[ \\t]*→) main prompt(?:\\s+shift[ \\t]*\\+[ \\t]*← next question)?[ \\t]*$",
+                flags: .Some("m"),
+                state: .Question,
+            },
+            DetectionRule { id: "permit.allow", pattern: "allow command\\?", flags: .Some("i"), state: .Permit },
+            DetectionRule { id: "permit.confirm", pattern: "press enter to confirm or esc to cancel", flags: .Some("i"), state: .Permit },
+            DetectionRule {
+                id: "permit.yn",
+                pattern: "\\[y/n\\]",
+                flags: .Some("i"),
+                state: .Permit,
+                approve_keys: .Some(["y"]),
+                deny_keys: .Some(["n"]),
+            },
+            DetectionRule { id: "permit.do-you-want", pattern: "do you want to", flags: .Some("i"), state: .Permit },
+            DetectionRule { id: "busy.esc-interrupt", pattern: "esc to interrupt", flags: .Some("i"), state: .Busy },
+        ],
+        title_rules: [
+            DetectionRule { id: "permit.title-action-required", pattern: "Action Required", state: .Permit },
+            DetectionRule { id: "busy.title-spinner", pattern: WORKING_TITLE_PATTERN, state: .Busy },
+        ],
+        approve_keys: .Some(["Enter"]),
+        deny_keys: .Some(["Escape"]),
+    }
+}
+
+pub fn opencode_manifest() -> DetectionManifest {
+    DetectionManifest {
+        agent: "opencode",
+        lines_from_bottom: 15u64,
+        prompt_marker: "",
+        rules: [
+            DetectionRule { id: "permit.required", pattern: "△ Permission required", state: .Permit },
+            DetectionRule {
+                id: "permit.dismiss-confirm",
+                pattern: "esc dismiss.*(enter confirm|enter submit|enter toggle)|(enter confirm|enter submit|enter toggle).*esc dismiss",
+                state: .Permit,
+            },
+            DetectionRule {
+                id: "busy.esc-interrupt",
+                pattern: "esc to interrupt|ctrl\\+c to interrupt|press esc to interrupt|esc again to interrupt",
+                state: .Busy,
+            },
+            DetectionRule { id: "busy.progress-bar", pattern: "(■|⬝){4,}", state: .Busy },
+        ],
+        title_rules: [],
+        approve_keys: .Some(["Enter"]),
+        deny_keys: .Some(["Escape"]),
+    }
+}
+
+pub fn pi_manifest() -> DetectionManifest {
+    DetectionManifest {
+        agent: "pi",
+        lines_from_bottom: 15u64,
+        prompt_marker: "",
+        rules: [
+            DetectionRule {
+                id: "busy.spinner-glyph",
+                pattern: "^[│┃][ \\t]*[\\u2801-\\u28FF][ \\t]*[│┃][ \\t]*$",
+                flags: .Some("m"),
+                state: .Busy,
+            },
+        ],
+        title_rules: [],
+        approve_keys: .None,
+        deny_keys: .None,
+    }
+}
+
+pub fn builtin_manifest(agent: str) -> Option<DetectionManifest> {
+    match agent {
+        "claude" => .Some(claude_manifest()),
+        "codex" => .Some(codex_manifest()),
+        "pi" => .Some(pi_manifest()),
+        "opencode" => .Some(opencode_manifest()),
+        _ => .None,
+    }
+}
+
+priv fn resolve_override_doc(doc: std.json.Value, agent: str, move builtin: Option<DetectionManifest>) -> Option<DetectionManifest> {
+    if !doc.is_object() { return builtin }
+    if doc.get_view("schemaVersion").is_some() {
+        let ver = fleet.json.get_u64(doc, "schemaVersion") ?? 0u64
+        if ver != SUPPORTED_SCHEMA_VERSION { return builtin }
+        let base_agent = match fleet.json.get_str(doc, "extends") {
+            .Some(ext) if builtin_manifest(ext).is_some() => ext,
+            _ => agent.clone(),
+        }
+        let base = match builtin_manifest(base_agent) {
+            .Some(b) => b,
+            .None => match move builtin {
+                .Some(b) => b,
+                .None => DetectionManifest { agent: agent.clone(), rules: [] },
+            },
+        }
+        let rules = apply_rule_ops(base.rules.view_of(), doc, "replaceRules", "disableRules", "appendRules")
+        let title_rules = apply_rule_ops(base.title_rules.view_of(), doc, "replaceTitleRules", "disableTitleRules", "appendTitleRules")
+        let lines_from_bottom = match fleet.json.get_u64(doc, "linesFromBottom") {
+            .Some(n) if n > 0u64 => n,
+            _ => base.lines_from_bottom,
+        }
+        let prompt_marker = fleet.json.get_str(doc, "promptMarker") ?? base.prompt_marker
+        let approve_keys: Option<Vec<str>> = match validate_keys_val(doc.get_view("approveKeys")) {
+            .Some(k) => .Some(move k),
+            .None => base.approve_keys,
+        }
+        let deny_keys: Option<Vec<str>> = match validate_keys_val(doc.get_view("denyKeys")) {
+            .Some(k) => .Some(move k),
+            .None => base.deny_keys,
+        }
+        return .Some(DetectionManifest {
+            agent: agent.clone(),
+            lines_from_bottom,
+            prompt_marker,
+            rules: move rules,
+            title_rules: move title_rules,
+            approve_keys,
+            deny_keys,
+        })
+    }
+
+    // Legacy wholesale override
+    let .Some(rules_arr) = doc.get_view("rules") else { return builtin }
+    if !rules_arr.is_array() { return builtin }
+    let rules = validate_rules_val(rules_arr)
+    let title_rules = match doc.get_view("titleRules") {
+        .Some(tr) if tr.is_array() => validate_rules_val(tr),
+        _ => [],
+    }
+    let lines_from_bottom = match fleet.json.get_u64(doc, "linesFromBottom") {
+        .Some(n) if n > 0u64 => n,
+        _ => DEFAULT_LINES_FROM_BOTTOM,
+    }
+    let prompt_marker = fleet.json.get_str(doc, "promptMarker") ?? ""
+    let approve_keys = validate_keys_val(doc.get_view("approveKeys"))
+    let deny_keys = validate_keys_val(doc.get_view("denyKeys"))
+    .Some(DetectionManifest {
+        agent: agent.clone(),
+        lines_from_bottom,
+        prompt_marker,
+        rules: move rules,
+        title_rules: move title_rules,
+        approve_keys,
+        deny_keys,
+    })
+}
+
+pub fn load_detection_manifest_from(agent: str, config_dir: str) -> DetectionManifest needs { std.sys.Fs } {
+    let builtin = builtin_manifest(agent)
+    let override_path = std.path.join(
+        std.path.join(std.path.join(config_dir, "fleet"), "detection"),
+        "$agent.json",
+    )
+    let resolved: Option<DetectionManifest> = if std.sys.Fs.exists(override_path) ?? false {
+        if (try { Option.Some(std.sys.Fs.read_text(override_path)?) } catch { _ => .None }) is .Some(raw) {
+            if fleet.json.parse(raw) is .Some(doc) {
+                resolve_override_doc(doc, agent, move builtin)
+            } else {
+                builtin
+            }
+        } else {
+            builtin
+        }
+    } else {
+        builtin
+    }
+    match resolved {
+        .Some(m) => m,
+        .None => DetectionManifest { agent: agent.clone(), rules: [] },
+    }
+}
+
+pub fn load_detection_manifest(agent: str) -> DetectionManifest needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config_dir = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    load_detection_manifest_from(agent, config_dir)
+}

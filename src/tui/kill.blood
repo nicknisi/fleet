@@ -1,0 +1,35 @@
+namespace fleet.tui
+
+@derive(Eq, Show)
+pub struct KillCheck {
+    pub ok: bool,
+    pub reason: str,
+}
+
+pub fn can_kill_session(state: fleet.state.AgentState) -> KillCheck {
+    match state.status {
+        .Idle | .Done | .Shell | .Down => KillCheck { ok: true, reason: "" },
+        .Busy => KillCheck { ok: false, reason: "Agent is working" },
+        .Permit => KillCheck { ok: false, reason: "Agent has a permission prompt" },
+        .Question => KillCheck { ok: false, reason: "Agent is asking a question" },
+    }
+}
+
+pub fn render_kill_confirm(state: fleet.state.AgentState, c: fleet.terminal.ColorConfig) -> Vec<str> {
+    let lines: Vec<str> = []
+    let check = can_kill_session(state)
+    let where_str = fleet.state.where_label(state)
+    let label = match fleet.state.agent_session_name(state) {
+        .Some(n) => "$where_str ($n)",
+        .None => where_str,
+    }
+    lines.push("${c.bold()}Kill ${state.pane_id}: $label?${c.reset()}")
+    lines.push("")
+    if !check.ok {
+        lines.push("${c.red()}Cannot kill: ${check.reason}${c.reset()}")
+        lines.push("${c.gray()}Press Esc to cancel${c.reset()}")
+        return lines
+    }
+    lines.push("${c.gray()}This closes the tmux pane. ${c.reset()}${c.yellow_bold()}y${c.reset()}${c.gray()} to confirm, Esc to cancel${c.reset()}")
+    lines
+}

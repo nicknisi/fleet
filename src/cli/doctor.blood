@@ -1,0 +1,206 @@
+namespace fleet.cli
+
+priv struct DoctorCheck {
+    name: str,
+    ok: bool,
+    detail: str,
+    advisory: bool = false,
+}
+
+priv struct RecordedPluginState {
+    recorded: bool = false,
+    local_marketplace: bool = false,
+    malformed: bool = false,
+    has_hooks: bool = false,
+}
+
+priv fn recorded_plugin_state(plugins_root: str) -> RecordedPluginState needs { std.sys.Fs } {
+    let result = RecordedPluginState {}
+    let path = std.path.join(plugins_root, "installed_plugins.json")
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return result }
+    let .Some(manifest) = fleet.json.parse(raw) else { return result }
+    let .Some(plugins_view) = manifest.get_view("plugins") else { return result }
+    if !plugins_view.is_object() { return result }
+    let .Some(plugins_val) = fleet.json.parse(plugins_view.encode()) else { return result }
+    let .Object { keys, values } = plugins_val else { return result }
+
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if !key.starts_with("fleet@") { continue }
+        result.recorded = true
+        if key == "fleet@fleet-local" { result.local_marketplace = true }
+        let entries = values[i]
+        if !entries.is_array() {
+            result.malformed = true
+            continue
+        }
+        for j in 0u64..entries.len() {
+            let .Some(entry) = entries.at_view(j) else { continue }
+            if !entry.is_object() {
+                result.malformed = true
+                continue
+            }
+            if entry.get_view("installPath") is .Some(ip_val) {
+                let .Some(ip) = ip_val.as_str() else {
+                    result.malformed = true
+                    continue
+                }
+                if !ip.is_empty() && exists_follow(std.path.join(std.path.join(ip, "hooks"), "hooks.json")) {
+                    result.has_hooks = true
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn installed_plugin_has_hooks(plugins_root: str) -> bool needs { std.sys.Fs } {
+    let r = recorded_plugin_state(plugins_root)
+    r.has_hooks && !r.malformed
+}
+
+pub fn focus_events_on(option: Option<str>) -> bool {
+    option == .Some("on")
+}
+
+pub fn marketplace_source_ok(mp_dir: str) -> bool needs { std.sys.Fs } {
+    exists_follow(std.path.join(std.path.join(std.path.join(mp_dir, "fleet"), "hooks"), "hooks.json"))
+}
+
+priv fn contains_ws_token(text: str, needle: str) -> bool {
+    for line in text.split("\n") {
+        for tok in line.split(" ") {
+            for sub in tok.split("\t") {
+                if sub == needle { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn run_doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let checks: Vec<DoctorCheck> = []
+
+    let tmux_res = fleet.tmux.tmux(["display-message", "-p", "#{version}"])
+    checks.push(DoctorCheck {
+        name: "tmux",
+        ok: tmux_res.exit_code == 0i32,
+        detail: if tmux_res.exit_code == 0i32 { "v${tmux_res.stdout.trim()}" } else { "not running" },
+    })
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let claude_cfg = match std.sys.Env.var("CLAUDE_CONFIG_DIR") {
+        .Some(v) if !v.is_empty() => v,
+        _ => std.path.join(home, ".claude"),
+    }
+    let plugin_dir = std.path.join(claude_cfg, "plugins")
+    let plugin_installed = exists_follow(plugin_dir)
+    checks.push(DoctorCheck {
+        name: "plugin directory",
+        ok: plugin_installed,
+        advisory: true,
+        detail: if plugin_installed { plugin_dir.clone() } else { "$plugin_dir (optional; native panes use discovery)" },
+    })
+
+    for dir in fleet.agents.load_agent_dirs() {
+        let ex = exists_follow(dir.status_dir)
+        checks.push(DoctorCheck {
+            name: "${dir.name} status dir",
+            ok: ex,
+            detail: if ex { dir.status_dir.clone() } else { "${dir.status_dir} (missing)" },
+        })
+    }
+
+    let fleet_installed = false
+    let local_mp_installed = false
+    let plugin_query_ok = false
+    let claude_cmd = std.sys.Command {
+        program: "claude",
+        args: ["plugin", "list"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    }
+    if (try { Option.Some(std.sys.Process.run_status(claude_cmd)?) } catch { _ => .None }) is .Some(out) {
+        if out.status == (std.sys.Exit.Code { code: 0u8 }) {
+            plugin_query_ok = true
+            fleet_installed = out.stdout.contains("fleet@")
+            local_mp_installed = contains_ws_token(out.stdout, "fleet@fleet-local")
+        }
+    }
+    checks.push(DoctorCheck {
+        name: "fleet plugin",
+        ok: fleet_installed,
+        advisory: true,
+        detail: if fleet_installed {
+            "installed"
+        } else if plugin_query_ok {
+            "not installed; native panes use discovery (optional hooks: fleet install)"
+        } else {
+            "could not query Claude plugins; native panes use discovery"
+        },
+    })
+
+    let recorded = recorded_plugin_state(plugin_dir)
+    let expect_hooks = fleet_installed || (!plugin_query_ok && recorded.recorded)
+    if expect_hooks {
+        let has_hooks = recorded.has_hooks && !recorded.malformed
+        let ip_json = std.path.join(plugin_dir, "installed_plugins.json")
+        checks.push(DoctorCheck {
+            name: "fleet hooks",
+            ok: has_hooks,
+            detail: if recorded.malformed {
+                "malformed Fleet metadata in $ip_json; hook updates unavailable, native discovery still works (reinstall: fleet install)"
+            } else if has_hooks {
+                "registered"
+            } else {
+                "installed plugin has no hooks/hooks.json; hook updates unavailable, native discovery still works (reinstall: fleet install)"
+            },
+        })
+    }
+
+    let mp_root = marketplace_dir()
+    let root_exists = exists_follow(mp_root)
+    let require_mp = expect_hooks && (if plugin_query_ok { local_mp_installed } else { recorded.local_marketplace })
+    if require_mp || root_exists {
+        let source_ok = marketplace_source_ok(mp_root)
+        let mp_fleet = std.path.join(mp_root, "fleet")
+        checks.push(DoctorCheck {
+            name: "marketplace source",
+            ok: source_ok,
+            advisory: !require_mp,
+            detail: if source_ok {
+                mp_fleet
+            } else if !root_exists {
+                "$mp_root (missing); installed plugin source unavailable (re-run: fleet install)"
+            } else {
+                "$mp_fleet does not resolve — likely a symlink into a Homebrew keg removed by brew upgrade; hooks silently stop loading (re-run: fleet install)"
+            },
+        })
+    }
+
+    let focus = fleet.tmux.get_tmux_option("focus-events")
+    let focus_ok = focus_events_on(focus)
+    checks.push(DoctorCheck {
+        name: "focus-events",
+        ok: focus_ok,
+        advisory: true,
+        detail: if focus_ok {
+            "on"
+        } else {
+            "off — per-client focus detection needs 'set -g focus-events on' for accurate suppression"
+        },
+    })
+
+    let all_ok = true
+    for check in checks {
+        let icon = if check.ok { "✓" } else if check.advisory { "!" } else { "✗" }
+        let color = if check.ok { "\x1b[32m" } else if check.advisory { "\x1b[33m" } else { "\x1b[31m" }
+        let line = "$color$icon\x1b[0m ${check.name}: ${check.detail}\n"
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch { _ => () }
+        if !check.ok && !check.advisory { all_ok = false }
+    }
+
+    if all_ok { 0u8 } else { 1u8 }
+}

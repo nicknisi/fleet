@@ -1,0 +1,234 @@
+namespace fleet.notify
+
+priv const HELPER_REL: str = "Applications/FleetNotifier.app/Contents/MacOS/fleet-notifier"
+priv const TITLE_LIMIT: u64 = 80u64
+priv const BODY_LIMIT: u64 = 240u64
+
+priv fn applescript_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    out.push_byte(0x22u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0x5cu8 {
+            out.push_str("\\\\")
+        } else if b == 0x22u8 {
+            out.push_str("\\\"")
+        } else if b < 0x20u8 {
+            out.push_byte(0x20u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x22u8)
+    out.to_str() ?? "\"\""
+}
+
+priv fn shell_quote(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 4u64)
+    out.push_byte(0x27u8)
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b == 0x27u8 {
+            out.push_str("'\"'\"'")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x27u8)
+    out.to_str() ?? "''"
+}
+
+priv fn is_ws_char(c: u32) -> bool {
+    c == 0x20u32 || c == 0x09u32 || c == 0x0au32 || c == 0x0du32 || c == 0x0bu32 || c == 0x0cu32
+}
+
+priv fn is_ctrl_char(c: u32) -> bool {
+    c < 0x20u32 || (c >= 0x7fu32 && c < 0xa0u32)
+}
+
+pub fn sanitize_notification_text(s: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for c in s.chars() {
+        chars.push(c)
+    }
+    let n = chars.len()
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let prev_ws = true
+    while i < n {
+        let ch = chars[i]
+        i += 1u64
+        if ch == 0x1bu32 {
+            if i < n {
+                let next = chars[i]
+                if next == 0x5bu32 {
+                    i += 1u64
+                    while i < n {
+                        let c = chars[i]
+                        i += 1u64
+                        if c >= 0x40u32 && c <= 0x7eu32 { break }
+                    }
+                } else if next == 0x5du32 || next == 0x50u32 || next == 0x58u32 || next == 0x5eu32 || next == 0x5fu32 {
+                    i += 1u64
+                    while i < n {
+                        let c = chars[i]
+                        i += 1u64
+                        if c == 0x07u32 { break }
+                        if c == 0x1bu32 && i < n && chars[i] == 0x5cu32 {
+                            i += 1u64
+                            break
+                        }
+                    }
+                }
+            }
+        } else if ch == 0x9bu32 {
+            while i < n {
+                let c = chars[i]
+                i += 1u64
+                if c >= 0x40u32 && c <= 0x7eu32 { break }
+            }
+        } else if is_ws_char(ch) {
+            if !prev_ws {
+                out.push_byte(0x20u8)
+                prev_ws = true
+            }
+        } else if !is_ctrl_char(ch) {
+            let _ = out.push_scalar(ch)
+            prev_ws = false
+        }
+    }
+    (out.to_str() ?? "").trim()
+}
+
+pub fn truncate_text(s: str, limit: u64) -> str {
+    let count = std.text.char_count(s)
+    if count <= limit { return s.clone() }
+    let keep = if limit > 1u64 { limit - 1u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let taken: u64 = 0u64
+    for c in s.chars() {
+        if taken >= keep { break }
+        let _ = out.push_scalar(c)
+        taken += 1u64
+    }
+    out.push_str("…")
+    out.to_str() ?? ""
+}
+
+pub fn build_click_command(fleet_exe: str, pane_id: str, socket: str, bundle: str) -> str {
+    let parts: Vec<str> = [
+        shell_quote(fleet_exe),
+        shell_quote("notification-open"),
+        shell_quote(pane_id),
+        shell_quote(socket),
+        shell_quote(bundle),
+    ]
+    std.text.join(parts, " ")
+}
+
+pub fn helper_path(home: str) -> str {
+    "$home/$HELPER_REL"
+}
+
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub program: str,
+    pub args: Vec<str>,
+    pub detached: bool,
+}
+
+pub fn plan_darwin_delivery(
+    title: str,
+    body: str,
+    click_command: Option<str>,
+    home: str,
+    helper_exists: bool,
+) -> CommandSpec {
+    let helper = helper_path(home)
+    if helper_exists {
+        let args: Vec<str> = [title.clone(), body.clone()]
+        if click_command is .Some(cmd) {
+            args.push(cmd.clone())
+        }
+        return CommandSpec { program: helper, args: move args, detached: true }
+    }
+    let script = "display notification ${applescript_quote(body)} with title ${applescript_quote(title)}"
+    CommandSpec { program: "osascript", args: ["-e", script], detached: false }
+}
+
+priv fn spawn_fire_and_forget(move spec: CommandSpec) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: spec.program,
+        args: spec.args,
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: spec.detached,
+    }
+    let spawned: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => .None }
+    match move spawned {
+        .Some(child) => {
+            let res = child.detach()
+            match move res {
+                .Ok(_) => (),
+                .Err(std.sys.IoDetachError { child: ch, .. }) => ch.abort(),
+            }
+        }
+        .None => (),
+    }
+}
+
+priv fn tmux_socket_from_env() -> str needs { std.sys.Env } {
+    let .Some(tmux) = std.sys.Env.var("TMUX") else { return "-" }
+    if tmux.is_empty() { return "-" }
+    let parts = tmux.split(",")
+    if !parts.is_empty() && !parts[0u64].is_empty() {
+        parts[0u64].clone()
+    } else {
+        "-"
+    }
+}
+
+pub fn deliver_desktop(title: str, body: str, pane_id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let os = std.os.target_os()
+    if os == 1u8 {
+        // macOS
+        let safe_title = truncate_text(sanitize_notification_text(title), TITLE_LIMIT)
+        let safe_body = truncate_text(sanitize_notification_text(body), BODY_LIMIT)
+        let exe = std.sys.Process.self_path() ?? "fleet"
+        let bundle = std.sys.Env.var("__CFBundleIdentifier") ?? "-"
+        let click = build_click_command(exe, pane_id, tmux_socket_from_env(), bundle)
+        let home = std.sys.Env.var("HOME") ?? ""
+        let exists = std.sys.Fs.exists(helper_path(home)) ?? false
+        let spec = plan_darwin_delivery(safe_title, safe_body, .Some(click), home, exists)
+        spawn_fire_and_forget(move spec)
+        return
+    }
+    if os == 0u8 {
+        // Linux
+        let has_display = match std.sys.Env.var("DISPLAY") {
+            .Some(v) => !v.is_empty(),
+            .None => false,
+        }
+        let has_wayland = match std.sys.Env.var("WAYLAND_DISPLAY") {
+            .Some(v) => !v.is_empty(),
+            .None => false,
+        }
+        if !has_display && !has_wayland { return }
+        let safe_title = truncate_text(sanitize_notification_text(title), TITLE_LIMIT)
+        let safe_body = truncate_text(sanitize_notification_text(body), BODY_LIMIT)
+        spawn_fire_and_forget(move CommandSpec {
+            program: "notify-send",
+            args: ["-u", "normal", safe_title, safe_body],
+            detached: true,
+        })
+    }
+}

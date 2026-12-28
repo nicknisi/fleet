@@ -1,0 +1,105 @@
+namespace fleet.tui
+
+priv fn safe_decision_text(value: str, max_len: u64) -> str {
+    let stripped = fleet.terminal.strip_ansi(value)
+    let out = std.bytes.Bytes.with_capacity(stripped.len())
+    let count: u64 = 0u64
+    for ch in stripped.chars() {
+        if count >= max_len { break }
+        if ch < 32u32 || ch == 127u32 {
+            out.push_byte(0x20u8)
+        } else {
+            let _ = out.push_scalar(ch)
+        }
+        count += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn dec_pad_end(s: str, w: u64) -> str {
+    let n = std.text.char_count(s)
+    if n >= w { return s.clone() }
+    "$s${fleet.terminal.repeat_char(" ", w - n)}"
+}
+
+priv fn dec_age_from(now: i64, ts: Option<i64>) -> str {
+    match ts {
+        .None => "—",
+        .Some(t) if t == 0i64 => "—",
+        .Some(t) => fleet.state.format_age_delta(now - t),
+    }
+}
+
+priv fn dec_opt_status(s: Option<fleet.state.AgentStatus>) -> str {
+    match s {
+        .Some(st) => st.wire_name(),
+        .None => "none",
+    }
+}
+
+pub fn render_decision(state: fleet.state.AgentState, c: fleet.terminal.ColorConfig) -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push("")
+    lines.push("${c.bold()}  Fleet — State Provenance${c.reset()}")
+    lines.push("")
+    lines.push("  ${c.gray()}session${c.reset()}   ${safe_decision_text(fleet.state.session_label(state), 240u64)}  ${c.gray()}(pane ${safe_decision_text(state.pane_id, 240u64)})${c.reset()}")
+    let agent_disp = if !state.agent_type.is_empty() { safe_decision_text(state.agent_type, 240u64) } else { "—" }
+    lines.push("  ${c.gray()}agent${c.reset()}     $agent_disp")
+    let tr_str = match state.tracking {
+        .Some(tr) => tr.wire_name(),
+        .None => "shell",
+    }
+    lines.push("  ${c.gray()}tracking${c.reset()}  $tr_str")
+
+    let display = fleet.state.status_display(state.status)
+    lines.push("")
+    lines.push("  ${c.gray()}final${c.reset()}     ${display.icon} ${display.label} ${c.gray()}(${state.status.wire_name()})${c.reset()}")
+
+    let .Some(d) = state.decision else {
+        lines.push("")
+        if !state.agent_type.is_empty() {
+            lines.push("  ${c.gray()}discovered agent (no hook) — no fusion decision was recorded${c.reset()}")
+        } else {
+            lines.push("  ${c.gray()}shell (no agent hook) — nothing to fuse${c.reset()}")
+        }
+        lines.push("")
+        lines.push("  ${c.gray()}Press any key to close${c.reset()}")
+        return lines
+    }
+
+    lines.push("")
+    lines.push("  ${c.bold()}candidates${c.reset()}")
+    lines.push("  ${dec_pad_end("source", 9u64)}${dec_pad_end("status", 9u64)}${dec_pad_end("age", 7u64)}detail")
+    lines.push(trim_end_str("  ${dec_pad_end("hook", 9u64)}${dec_pad_end(dec_opt_status(d.candidates.hook), 9u64)}${dec_pad_end(dec_age_from(d.now, .Some(d.hook_ts)), 7u64)}"))
+    lines.push(trim_end_str("  ${dec_pad_end("event", 9u64)}${dec_pad_end(dec_opt_status(d.candidates.event), 9u64)}${dec_pad_end(dec_age_from(d.now, d.event_ts), 7u64)}"))
+    let scrape_detail = if d.candidates.scrape.is_some() {
+        let rid = safe_decision_text(d.scrape_rule_id ?? "—", 240u64)
+        "rule: $rid"
+    } else {
+        ""
+    }
+    lines.push(trim_end_str("  ${dec_pad_end("scrape", 9u64)}${dec_pad_end(dec_opt_status(d.candidates.scrape), 9u64)}${dec_pad_end("", 7u64)}$scrape_detail"))
+
+    lines.push("")
+    lines.push("  ${c.bold()}decision${c.reset()}")
+    lines.push("  ${dec_pad_end("winner", 11u64)}${d.winner.wire_name()}")
+    lines.push("  ${dec_pad_end("reason", 11u64)}${safe_decision_text(d.reason, 240u64)}")
+    lines.push("  ${dec_pad_end("rule id", 11u64)}${safe_decision_text(d.scrape_rule_id ?? "—", 240u64)}")
+    let wt = if d.working_timeout_fired { "fired (stale BUSY → idle)" } else { "not fired" }
+    lines.push("  ${dec_pad_end("timeout", 11u64)}$wt")
+
+    lines.push("")
+    lines.push("  ${c.gray()}decision timestamps${c.reset()}")
+    lines.push("  ${dec_pad_end("now", 11u64)}${d.now}")
+    let hts = if d.hook_ts == 0i64 { "—" } else { "${d.hook_ts}" }
+    lines.push("  ${dec_pad_end("hook ts", 11u64)}$hts")
+    let ets = match d.event_ts {
+        .Some(t) => "$t",
+        .None => "—",
+    }
+    lines.push("  ${dec_pad_end("event ts", 11u64)}$ets")
+
+    lines.push("")
+    lines.push("  ${c.gray()}Press any key to close${c.reset()}")
+    lines
+}

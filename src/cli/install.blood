@@ -1,0 +1,281 @@
+namespace fleet.cli
+
+priv const FLEET_MANAGED_MARKER: str = "# fleet-managed"
+priv const FLEET_TMUX_LINE: str = "run-shell \"fleet statusline --inject\" # fleet-managed"
+priv const FLEET_KEYBIND_SIDEBAR: str = "bind-key f run-shell \"fleet sidebar --from '#{pane_id}' --client '#{client_name}'\" # fleet-managed"
+priv const FLEET_KEYBIND_POPUP: str = "bind-key F display-popup -E -w 80% -h 60% fleet # fleet-managed"
+
+/// Follows symlinks (matching Node's existsSync).
+pub fn exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn resolve_plugin_dir(candidates: [str]) -> Option<str> needs { std.sys.Fs } {
+    for dir in candidates {
+        let hooks_json = std.path.join(std.path.join(dir, "hooks"), "hooks.json")
+        if exists_follow(hooks_json) {
+            return .Some(dir.clone())
+        }
+    }
+    .None
+}
+
+pub fn stable_keg_path(dir: str) -> Option<str> {
+    let idx = dir.find("/Cellar/") catch { _ => return .None }
+    let prefix = dir[0u64..idx]
+    let after = dir[(idx + 8u64)..dir.len()]
+    let slash = after.find("/") catch { _ => return .None }
+    let pkg_name = after[0u64..slash]
+    let rest = after[(slash + 1u64)..after.len()]
+    if pkg_name.is_empty() || rest.is_empty() || rest.contains("/") { return .None }
+    .Some("$prefix/opt/$pkg_name")
+}
+
+pub fn fleet_plugin_dir() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = []
+    if (try { Option.Some(std.sys.Process.self_path()?) } catch { _ => .None }) is .Some(exe) {
+        if (try { Option.Some(std.path.parent(exe)?) } catch { _ => .None }) is .Some(bin_dir) {
+            let from_bin = try { std.path.parent(bin_dir)? } catch { _ => bin_dir.clone() }
+            if stable_keg_path(from_bin) is .Some(keg) {
+                candidates.push(keg)
+            }
+            candidates.push(from_bin)
+        }
+    }
+    candidates.push(".")
+    resolve_plugin_dir(candidates.view_of())
+}
+
+pub fn marketplace_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "fleet-marketplace")
+}
+
+pub fn tmux_conf_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let xdg = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) if !v.is_empty() => v,
+        _ => std.path.join(home, ".config"),
+    }
+    let xdg_path = std.path.join(std.path.join(xdg, "tmux"), "tmux.conf")
+    if exists_follow(xdg_path) { return xdg_path }
+    let legacy = std.path.join(home, ".tmux.conf")
+    if exists_follow(legacy) { return legacy }
+    xdg_path
+}
+
+pub fn add_tmux_conf_line(path: str) -> bool needs { std.sys.Fs } {
+    if !exists_follow(path) { return false }
+    let contents = try { std.sys.Fs.read_text(path)? } catch { _ => return false }
+    if contents.contains(FLEET_MANAGED_MARKER) { return true }
+    let sep = if contents.is_empty() || contents.ends_with("\n") { "\n" } else { "\n\n" }
+    let next = "$contents$sep$FLEET_TMUX_LINE\n"
+    let _ = try { std.sys.write_text(path, next)? } catch { _ => return false }
+    true
+}
+
+priv fn collapse_triple_newlines(s: str) -> str {
+    let cur = s.clone()
+    while cur.contains("\n\n\n") {
+        cur = cur.replace("\n\n\n", "\n\n")
+    }
+    cur
+}
+
+pub fn remove_tmux_conf_line(path: str) -> bool needs { std.sys.Fs } {
+    if !exists_follow(path) { return false }
+    let contents = try { std.sys.Fs.read_text(path)? } catch { _ => return false }
+    if !contents.contains(FLEET_MANAGED_MARKER) { return true }
+    let kept: Vec<str> = []
+    for line in contents.split("\n") {
+        if !line.contains(FLEET_MANAGED_MARKER) {
+            kept.push(line.clone())
+        }
+    }
+    let next = collapse_triple_newlines(std.text.join(kept, "\n"))
+    let _ = try { std.sys.write_text(path, next)? } catch { _ => return false }
+    true
+}
+
+pub fn migrate_sidebar_keybind(contents: str) -> str {
+    let out: Vec<str> = []
+    for line in contents.split("\n") {
+        if line.contains(FLEET_MANAGED_MARKER) && line.starts_with("bind-key f ") {
+            out.push(FLEET_KEYBIND_SIDEBAR.clone())
+        } else {
+            out.push(line.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn ask_yes_no(question: str) -> bool needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0i32) { return false }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(question).view_of())? } catch { _ => return false }
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => return false }
+    if n == 0u64 { return false }
+    let ans = (buf.to_str() ?? "").trim()
+    ans.starts_with("y") || ans.starts_with("Y")
+}
+
+pub fn add_tmux_keybind_lines(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if !exists_follow(path) { return [] }
+    let original = try { std.sys.Fs.read_text(path)? } catch { _ => return [] }
+    let contents = migrate_sidebar_keybind(original)
+    let added: Vec<str> = []
+    let candidates: [(str, str); 2] = [
+        (FLEET_KEYBIND_SIDEBAR, "Add tmux binding — prefix+f: toggle fleet in a $SIDEBAR_WIDTH-col sidebar split? [y/N] "),
+        (FLEET_KEYBIND_POPUP, "Add tmux binding — prefix+F: fleet in a popup? [y/N] "),
+    ]
+    for cand in candidates {
+        if contents.contains(cand.0) { continue }
+        if ask_yes_no(cand.1) {
+            let nl = if contents.is_empty() || contents.ends_with("\n") { "" } else { "\n" }
+            contents.push("$nl${cand.0}\n")
+            added.push(cand.0.clone())
+        } else {
+            let msg = "  skipped — add it yourself anytime:\n    ${cand.0}\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+        }
+    }
+    if contents != original {
+        let _ = try { std.sys.write_text(path, contents)? } catch { _ => () }
+    }
+    added
+}
+
+pub fn link_plugin_dir(fleet_dir: str, link: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(link)? } catch { _ => () }
+    let _ = try { std.sys.Fs.symlink(fleet_dir, link)? } catch { _ => () }
+}
+
+priv fn ensure_marketplace(fleet_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let mp_dir = marketplace_dir()
+    let mp_meta = std.path.join(mp_dir, ".claude-plugin")
+    let _ = try { std.sys.Fs.make_dir_all(mp_meta)? } catch { _ => () }
+    let manifest = """
+{
+  "name": "fleet-local",
+  "description": "Local Fleet plugin marketplace",
+  "owner": {
+    "name": "Nick Nisi",
+    "email": "nick@nisi.org"
+  },
+  "plugins": [
+    {
+      "name": "fleet",
+      "source": "./fleet",
+      "description": "Agent dashboard TUI"
+    }
+  ]
+}
+"""
+    let _ = try { std.sys.write_text(std.path.join(mp_meta, "marketplace.json"), manifest)? } catch { _ => () }
+    link_plugin_dir(fleet_dir, std.path.join(mp_dir, "fleet"))
+    mp_dir
+}
+
+priv fn run_inherit(program: str, args: [str]) -> u8 needs { std.sys.Process } {
+    let v: Vec<str> = []
+    for a in args { v.push(a.clone()) }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: move v,
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0u64,
+    }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        match out.status {
+            .Code { code } => code,
+            _ => 1u8,
+        }
+    } catch {
+        _ => 1u8
+    }
+}
+
+priv fn notifier_app_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(std.path.join(home, "Applications"), "FleetNotifier.app")
+}
+
+pub fn run_notifier_install_step() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if std.os.target_os() != 1u8 { return }
+    let .Some(fleet_dir) = fleet_plugin_dir() else { return }
+    let script = std.path.join(std.path.join(fleet_dir, "scripts"), "install-notifier.sh")
+    if !exists_follow(script) { return }
+    if run_inherit("bash", [script, "--quiet"]) != 0u8 {
+        let _ = try { std.sys.Stdio.write_out(b"  skipped macOS notification helper (install failed)\n")? } catch { _ => () }
+        return
+    }
+    let helper = std.path.join(std.path.join(std.path.join(notifier_app_path(), "Contents"), "MacOS"), "fleet-notifier")
+    if !exists_follow(helper) { return }
+    if run_inherit(helper, ["--setup"]) == 0u8 {
+        let _ = try { std.sys.Stdio.write_out(b"Enabled click-to-jump notifications (FleetNotifier.app installed)\n")? } catch { _ => () }
+    } else {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("  notifications are off — enable: System Settings → Notifications → FleetNotifier\n").view_of())? } catch { _ => () }
+    }
+}
+
+pub fn run_notifier_uninstall_step() needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target_os() != 1u8 { return }
+    let _ = try { std.sys.Fs.remove_tree(notifier_app_path())? } catch { _ => () }
+}
+
+pub fn run_install() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(fleet_dir) = fleet_plugin_dir() else {
+        let msg = "fleet install failed: could not find a plugin directory containing hooks/hooks.json.\nWithout hooks, Claude Code writes no status files and the dashboard stays empty.\nIf fleet was installed via Homebrew, the package may be missing the hooks/ directory — try upgrading.\n"
+        let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+        return 1u8
+    }
+    let mp_dir = ensure_marketplace(fleet_dir)
+    let add_code = run_inherit("claude", ["plugin", "marketplace", "add", mp_dir])
+    if add_code != 0u8 {
+        std.sys.Stdio.eprintln("Failed to register fleet marketplace")
+        return add_code
+    }
+    let inst_code = run_inherit("claude", ["plugin", "install", "fleet"])
+    if inst_code != 0u8 { return inst_code }
+
+    let conf_path = tmux_conf_path()
+    if add_tmux_conf_line(conf_path) {
+        let msg = "Added fleet statusline hook to $conf_path\n"
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+    } else {
+        std.sys.Stdio.eprintln("tmux.conf not found at $conf_path — skipping tmux integration")
+    }
+
+    let added = add_tmux_keybind_lines(conf_path)
+    if !added.is_empty() {
+        let msg = "Added ${added.len()} fleet keybinding(s) — reload with: tmux source-file $conf_path\n"
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+    }
+
+    run_notifier_install_step()
+    let _ = run_status_line_inject(false)
+    0u8
+}
+
+pub fn run_uninstall() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let _ = run_status_line_remove()
+    run_notifier_uninstall_step()
+
+    let conf_path = tmux_conf_path()
+    if remove_tmux_conf_line(conf_path) {
+        let msg = "Removed fleet statusline hook from $conf_path\n"
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())? } catch { _ => () }
+    }
+
+    let code = run_inherit("claude", ["plugin", "uninstall", "fleet"])
+    let _ = run_inherit("claude", ["plugin", "marketplace", "remove", "fleet-local"])
+    code
+}

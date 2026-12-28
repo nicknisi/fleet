@@ -1,0 +1,112 @@
+namespace fleet.agents
+
+test "load_agent_dirs_from handles agents.json, empty array, legacy conf, and cache fallback" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg/fleet")?
+        std.sys.write_text("/cfg/fleet/agents.json", "{\"agents\":[]}")?
+        assert load_agent_dirs_from("/cfg", "/home/u").is_empty()
+
+        std.sys.write_text(
+            "/cfg/fleet/agents.json",
+            "{\"agents\":[{\"name\":\"claude\",\"statusDir\":\"~/.cache/claude-status\"},{\"bad\":1}]}",
+        )?
+        let dirs = load_agent_dirs_from("/cfg", "/home/u")
+        assert dirs.len() == 1u64
+        assert dirs[0u64] == AgentDir { name: "claude", status_dir: "/home/u/.cache/claude-status" }
+
+        std.sys.Fs.remove("/cfg/fleet/agents.json")?
+        std.sys.Fs.make_dir_all("/cfg/agent-status")?
+        std.sys.write_text("/cfg/agent-status/agents.conf", "# comment\npi = $$HOME/.cache/pi-status\n")?
+        let leg = load_agent_dirs_from("/cfg", "/home/u")
+        assert leg.len() == 1u64
+        assert leg[0u64] == AgentDir { name: "pi", status_dir: "/home/u/.cache/pi-status" }
+
+        std.sys.Fs.remove("/cfg/agent-status/agents.conf")?
+        std.sys.Fs.make_dir_all("/home/u/.cache/codex-status")?
+        let fb = load_agent_dirs_from("/cfg", "/home/u")
+        assert fb.len() == 1u64
+        assert fb[0u64] == AgentDir { name: "codex", status_dir: "/home/u/.cache/codex-status" }
+    }
+}
+
+test "normalize_comm, parse_ps_table, walk_to_pane, and discover_agents" {
+    assert normalize_comm("-zsh") == "zsh"
+    assert normalize_comm("/usr/local/bin/aider") == "aider"
+    assert normalize_comm("  claude  ") == "claude"
+
+    let ps = [
+        "  100     1 -zsh",
+        "  200   100 /usr/bin/aider",
+        "  300     1 -zsh",
+        "  301   300 codex",
+    ]
+    let pane_pids: Map<u64, str> = Map.new()
+    pane_pids.insert(100u64, "%1")
+    pane_pids.insert(300u64, "%2")
+
+    let caps: Map<str, str> = Map.new()
+    caps.insert("%1", "⠋ Thinking...")
+    caps.insert("%2", "⠋ ambient codex particle")
+
+    let scan = discover_agents(
+        ps,
+        pane_pids,
+        caps,
+        DiscoveryOpts {
+            allowlist: default_allowlist(),
+            idle_secs: 3u64,
+            now: 100u64,
+            last_working: Map.new(),
+        },
+    )
+    assert scan.agents.len() == 2u64
+    // aider uses braille glyph -> working; codex ignores ambient braille -> not working
+    for a in scan.agents {
+        if a.pane_id == "%1" {
+            assert a.agent_type == "aider" && a.working
+        } else if a.pane_id == "%2" {
+            assert a.agent_type == "codex" && !a.working
+        } else {
+            assert false
+        }
+    }
+
+    // Debounce keeps aider working at t=102 without glyph, stops at t=103
+    let empty_caps: Map<str, str> = Map.new()
+    let s2 = discover_agents(
+        ps,
+        pane_pids,
+        empty_caps,
+        DiscoveryOpts {
+            allowlist: default_allowlist(),
+            idle_secs: 3u64,
+            now: 102u64,
+            last_working: scan.last_working.clone(),
+        },
+    )
+    for a in s2.agents {
+        if a.pane_id == "%1" { assert a.working }
+    }
+    let s3 = discover_agents(
+        ps,
+        pane_pids,
+        empty_caps,
+        DiscoveryOpts {
+            allowlist: default_allowlist(),
+            idle_secs: 3u64,
+            now: 103u64,
+            last_working: s2.last_working,
+        },
+    )
+    for a in s3.agents {
+        if a.pane_id == "%1" { assert !a.working }
+    }
+}
+
+test "parse_discovery_config handles defaults and overrides" {
+    let def = parse_discovery_config(.None, .None, .None)
+    assert def.enabled && def.idle_secs == 3u64 && def.allowlist.contains("aider")
+
+    let off = parse_discovery_config(.Some("off"), .Some("/bin/myagent, custom"), .Some("5"))
+    assert !off.enabled && off.idle_secs == 5u64 && off.allowlist.contains("myagent") && off.allowlist.contains("custom")
+}

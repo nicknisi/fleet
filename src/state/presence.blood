@@ -1,0 +1,30 @@
+namespace fleet.state
+
+@derive(Copy, Eq, Show)
+pub enum Presence {
+    Present,
+    Absent,
+    Unknown,
+}
+
+pub struct LivePaneSet {
+    pub ok: bool,
+    pub pane_ids: Set<str>,
+}
+
+pub fn live_pane_set(result: fleet.tmux.ListPanesResult) -> LivePaneSet {
+    let ids: Set<str> = Set.new()
+    for p in result.panes {
+        let _ = ids.insert(p.pane_id.clone())
+    }
+    LivePaneSet { ok: result.ok, pane_ids: move ids }
+}
+
+pub fn classify_pane(pane_id: str, live: LivePaneSet) -> Presence {
+    if !live.ok { return .Unknown }
+    if live.pane_ids.contains(pane_id) { .Present } else { .Absent }
+}
+
+pub fn is_deletable(presence: Presence) -> bool {
+    presence == .Absent
+}

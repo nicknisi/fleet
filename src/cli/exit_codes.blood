@@ -1,0 +1,8 @@
+namespace fleet.cli
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_USAGE: u8 = 1u8
+pub const EXIT_NO_MATCH: u8 = 2u8
+pub const EXIT_AMBIGUOUS: u8 = 3u8
+pub const EXIT_TMUX_UNAVAILABLE: u8 = 4u8
+pub const EXIT_TIMEOUT: u8 = 124u8

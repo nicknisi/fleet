@@ -1,0 +1,576 @@
+namespace fleet.tmux_e2e_tests
+
+priv fn check(cond: bool, msg: str) needs { std.sys.Stdio } {
+    if !cond {
+        std.sys.Stdio.eprintln("ASSERT FAILED: $msg")
+    }
+    assert(cond)
+}
+
+priv fn check_eq_status(a: fleet.state.AgentStatus, b: fleet.state.AgentStatus) {
+    assert(a == b)
+}
+
+priv fn check_eq_str(a: str, b: str) needs { std.sys.Stdio } {
+    if a != b {
+        std.sys.Stdio.eprintln("STR MISMATCH:\n  got:  [$a]\n  want: [$b]")
+    }
+    assert(a == b)
+}
+
+priv fn check_eq_u64(a: u64, b: u64) {
+    assert(a == b)
+}
+
+priv fn has_tmux() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "which",
+        args: ["tmux"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+    match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn run_tmux_sock(sock: str, args: [str]) -> fleet.tmux.TmuxResult needs { std.sys.Process } {
+    let full: Vec<str> = ["-S", sock.clone(), "-f", "/dev/null"]
+    for a in args {
+        full.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: "tmux",
+        args: move full,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+    }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let code: i32 = match out.status {
+            .Code { code } => code.to_i32(),
+            _ => -1i32,
+        }
+        fleet.tmux.TmuxResult { exit_code: code, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        e => fleet.tmux.TmuxResult { exit_code: -1i32, stdout: "", stderr: "$e" }
+    }
+}
+
+priv fn wait_for_screen(sock: str, pane: str, needle: str, timeout_ms: i64) -> bool
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let deadline = (std.sys.Clock.wall().ns / 1_000_000i64) + timeout_ms
+    while (std.sys.Clock.wall().ns / 1_000_000i64) < deadline {
+        let cap = run_tmux_sock(sock, ["capture-pane", "-p", "-t", pane.clone()]).stdout
+        if cap.contains(needle) { return true }
+        std.sys.Clock.sleep(std.time.millis(25i64))
+    }
+    false
+}
+
+priv fn write_status(status_dir: str, pane: str, session: str, state: str, ts: i64, tmux_pid: Option<u64>, name: Option<str>)
+    needs { std.sys.Fs }
+{
+    let num = if pane.starts_with("%") { pane[1u64..pane.len()].clone() } else { pane.clone() }
+    let path = "$status_dir/$num.status"
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"pane\":")
+    b.push_str(fleet.json.quote_str(pane))
+    b.push_str(",\"session\":")
+    b.push_str(fleet.json.quote_str(session))
+    b.push_str(",\"state\":")
+    b.push_str(fleet.json.quote_str(state))
+    b.push_str(",\"tool\":\"\",\"ts\":$ts")
+    if tmux_pid is .Some(pid) {
+        b.push_str(",\"tmux_pid\":$pid")
+    }
+    if name is .Some(n) {
+        b.push_str(",\"name\":")
+        b.push_str(fleet.json.quote_str(n))
+    }
+    b.push_str("}")
+    let _ = try { std.sys.write_text(path, b.to_str() ?? "{}")? } catch { _ => () }
+}
+
+priv fn make_temp_root(prefix: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let id = try { std.Uuid.v4()?.text() } catch { _ => "${std.perf.now_ns()}" }
+    let root = "/tmp/$prefix-$pid-$id"
+    let _ = try { std.sys.Fs.make_dir_all(root.clone())? } catch { _ => () }
+    root
+}
+
+priv fn cleanup_tmux(sock: str, root: str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = run_tmux_sock(sock, ["kill-server"])
+    let _ = try { std.sys.Fs.remove_tree(root)? } catch { _ => () }
+}
+
+priv fn find_pane_state(states: [fleet.state.AgentState], pane_id: str) -> Option<fleet.state.AgentState> {
+    for s in states {
+        if s.pane_id == pane_id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn now_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn make_env_patch(tmux_env: str, root: str) -> std.sys.EnvPatch {
+    try {
+        std.sys.EnvPatch.new()
+            .set("TMUX", tmux_env)?
+            .set("TMUX_TMPDIR", root.clone())?
+            .set("XDG_CONFIG_HOME", "$root/config")?
+    } catch {
+        _ => std.sys.EnvPatch.new()
+    }
+}
+
+priv fn start_private_tmux(prefix: str) -> (str, str, str, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let root = make_temp_root(prefix)
+    let sock = "$root/srv.sock"
+    let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "holder", "-x", "100", "-y", "35"])
+    let pid = run_tmux_sock(sock, ["display-message", "-p", "#{pid}"]).stdout.trim()
+    let tmux_env = "$sock,$pid,0"
+    (root, sock, pid, tmux_env)
+}
+
+test "real tmux: control-mode reads fused state, captures cleanly, and dead client falls back to fork" {
+    provide { std.sys.Host } {
+        if !has_tmux() { return }
+        let (root, sock, _pid, tmux_env) = start_private_tmux("fleet-blood-ctl")
+        let status_dir = "$root/status"
+        let _ = try { std.sys.Fs.make_dir_all(status_dir.clone())? } catch { _ => () }
+        let dirs = [fleet.agents.AgentDir { name: "claude", status_dir: status_dir.clone() }]
+
+        let patch = make_env_patch(tmux_env, root)
+        provide { std.sys.Env.Overlay(patch) } {
+            // 1. Control client reads the same fused PERMIT state as fork path even with client-attached hooks
+            let _ = run_tmux_sock(
+                sock,
+                ["set-hook", "-g", "client-attached[80]", "if-shell -F \"#{client_control_mode}\" { refresh-client -f ignore-size }"],
+            )
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "a1", "-x", "80", "-y", "24", "cat"])
+            let pane_a = run_tmux_sock(sock, ["display-message", "-p", "-t", "a1", "#{pane_id}"]).stdout.trim()
+            write_status(status_dir, pane_a, "a1", "permit", now_sec(), .None, .None)
+
+            let client = try { fleet.tmux.TmuxControlClient.connect()? } catch {
+                e => {
+                    cleanup_tmux(sock, root)
+                    check(false, "control connect failed: ${e.message}")
+                    return
+                }
+            }
+            let eng = fleet.state.RefreshEngine.new()
+            // Fast refresh right after attach + alternating fast/slow refreshes must never lose panes
+            for step in 0u64..4u64 {
+                let states = try {
+                    if step % 2u64 == 0u64 {
+                        eng.refresh_states_tui(dirs, mut client)?
+                    } else {
+                        eng.full_refresh_states_tui(dirs, mut client)?
+                    }
+                } catch {
+                    e => {
+                        client.close()
+                        cleanup_tmux(sock, root)
+                        check(false, "control refresh failed: ${e.message}")
+                        return
+                    }
+                }
+                let found = find_pane_state(states.view_of(), pane_a)
+                check(found.is_some(), "pane found via control mode on every tick")
+                if found is .Some(s) {
+                    check_eq_status(s.status, fleet.state.AgentStatus.Permit)
+                }
+            }
+
+            // 2. Interleaved captures across two panes never share another pane's buffer
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "b1", "-x", "80", "-y", "24", "cat"])
+            let pane_b = run_tmux_sock(sock, ["display-message", "-p", "-t", "b1", "#{pane_id}"]).stdout.trim()
+            let _ = run_tmux_sock(sock, ["send-keys", "-t", pane_a.clone(), "-l", "ALPHA-CONTROL"])
+            let _ = run_tmux_sock(sock, ["send-keys", "-t", pane_b.clone(), "-l", "BETA-CONTROL"])
+            check(wait_for_screen(sock, pane_a, "ALPHA-CONTROL", 3000i64), "alpha painted")
+            check(wait_for_screen(sock, pane_b, "BETA-CONTROL", 3000i64), "beta painted")
+
+            for i in 0u64..8u64 {
+                let cap = try {
+                    if i % 2u64 == 1u64 {
+                        client.capture_pane(pane_b, false)?
+                    } else {
+                        client.capture_pane(pane_a, true)?
+                    }
+                } catch {
+                    e => {
+                        client.close()
+                        cleanup_tmux(sock, root)
+                        check(false, "control capture failed: ${e.message}")
+                        return
+                    }
+                }
+                if i % 2u64 == 1u64 {
+                    check(cap.contains("BETA-CONTROL"), "odd capture contains beta")
+                    check(!cap.contains("ALPHA-CONTROL"), "odd capture excludes alpha")
+                } else {
+                    check(cap.contains("ALPHA-CONTROL"), "even capture contains alpha")
+                    check(!cap.contains("BETA-CONTROL"), "even capture excludes beta")
+                }
+            }
+
+            // 3. Dead control client flips latch (false -> true) and falls back to fork transport
+            client.close()
+            write_status(status_dir, pane_a, "a1", "working", now_sec() + 1i64, .None, .None)
+            let client2 = try { fleet.tmux.TmuxControlClient.connect()? } catch {
+                _ => {
+                    cleanup_tmux(sock, root)
+                    check(false, "reconnect failed")
+                    return
+                }
+            }
+            // Detach every control client from the tmux server so its next read hits EOF.
+            let cnames = run_tmux_sock(sock, ["list-clients", "-F", "#{client_name}"]).stdout
+            for cn in cnames.split("\n") {
+                let name = cn.trim()
+                if !name.is_empty() {
+                    let _ = run_tmux_sock(sock, ["detach-client", "-t", name])
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(50i64))
+            let latch_dead = false
+            let states2 = try {
+                eng.full_refresh_states_tui(dirs, mut client2)?
+            } catch {
+                _ => {
+                    latch_dead = true
+                    eng.full_refresh_states(dirs, false)
+                }
+            }
+            client2.close()
+            check(latch_dead, "detached control client must fail and trigger fork fallback")
+            let found2 = find_pane_state(states2.view_of(), pane_a)
+            check(found2.is_some(), "fork fallback returns pane")
+            if found2 is .Some(s) {
+                check_eq_status(s.status, fleet.state.AgentStatus.Busy)
+            }
+        }
+        cleanup_tmux(sock, root)
+    }
+}
+
+test "real tmux: interaction-time validation, raw passthrough expected_pid, and permit keys" {
+    provide { std.sys.Host } {
+        if !has_tmux() { return }
+        let (root, sock, _pid, tmux_env) = start_private_tmux("fleet-blood-val")
+        let status_dir = "$root/status"
+        let _ = try { std.sys.Fs.make_dir_all(status_dir.clone())? } catch { _ => () }
+        let dirs = [fleet.agents.AgentDir { name: "claude", status_dir: status_dir.clone() }]
+
+        let patch = make_env_patch(tmux_env, root)
+        provide { std.sys.Env.Overlay(patch) } {
+            let eng = fleet.state.RefreshEngine.new()
+            // 1. Old Stop cannot authorize sending over a newer working hook
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "s1", "-x", "80", "-y", "24", "cat"])
+            let pane = run_tmux_sock(sock, ["display-message", "-p", "-t", "s1", "#{pane_id}"]).stdout.trim()
+            write_status(status_dir, pane, "s1", "idle", now_sec(), .None, .None)
+            let .Some(target) = find_pane_state(eng.full_refresh_states(dirs, false).view_of(), pane) else {
+                cleanup_tmux(sock, root)
+                check(false, "initial state found")
+                return
+            }
+            write_status(status_dir, pane, "s1", "working", now_sec() + 2i64, .None, .None)
+            let num = pane[1u64..pane.len()].clone()
+            let _ = try {
+                std.sys.write_text("$status_dir/$num.events.jsonl", "{\"event\":\"Stop\",\"ts\":${now_sec() - 10i64}}\n")?
+            } catch { _ => () }
+            let checked1 = try { eng.refresh_action_state(target, dirs)? } catch {
+                e => {
+                    cleanup_tmux(sock, root)
+                    check(false, "unexpected error: ${e.message}")
+                    return
+                }
+            }
+            check_eq_status(checked1.status, fleet.state.AgentStatus.Busy)
+
+            // 2. Fresh screen permission evidence blocks a previously idle target
+            let _ = try { std.sys.Fs.remove_tree("$status_dir/$num.events.jsonl")? } catch { _ => () }
+            write_status(status_dir, pane, "s1", "idle", now_sec() + 3i64, .None, .None)
+            let .Some(idle_target) = find_pane_state(eng.full_refresh_states(dirs, false).view_of(), pane) else {
+                cleanup_tmux(sock, root)
+                check(false, "idle target found")
+                return
+            }
+            let _ = run_tmux_sock(sock, ["send-keys", "-t", pane.clone(), "-l", "Do you want to proceed? [y/n]"])
+            check(wait_for_screen(sock, pane, "[y/n]", 3000i64), "prompt painted")
+            let checked2 = try { eng.refresh_action_state(idle_target, dirs)? } catch {
+                e => {
+                    cleanup_tmux(sock, root)
+                    check(false, "unexpected error2: ${e.message}")
+                    return
+                }
+            }
+            check_eq_status(checked2.status, fleet.state.AgentStatus.Permit)
+
+            // 3. Respawned pane rejects refresh_action_state and ignores send_raw_key with old pid
+            let _ = run_tmux_sock(sock, ["respawn-pane", "-k", "-t", pane.clone(), "cat"])
+            let respawn_err: Option<str> = try {
+                let _ = eng.refresh_action_state(idle_target, dirs)?
+                .None
+            } catch {
+                fleet.state.ActionVerifyError { message } => .Some(message)
+            }
+            check(respawn_err is .Some(m) && m.contains("disappeared or changed"), "respawn rejected")
+
+            let _ = try { fleet.tmux.send_raw_key(pane, b"private-old-input", idle_target.pane_pid)? } catch { _ => () }
+            let cur_pid = std.num.parse_u64(
+                run_tmux_sock(sock, ["display-message", "-p", "-t", pane.clone(), "#{pane_pid}"]).stdout.trim(),
+            ) ?? 0u64
+            let _ = try { fleet.tmux.send_raw_key(pane, b"current-input", .Some(cur_pid))? } catch { _ => () }
+            check(wait_for_screen(sock, pane, "current-input", 3000i64), "current pid input delivered")
+            let final_cap = run_tmux_sock(sock, ["capture-pane", "-p", "-t", pane.clone()]).stdout
+            check(!final_cap.contains("private-old-input"), "old pid input never delivered")
+
+            // 4. resolve_permit_keys + send_key_names
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "p1", "-x", "80", "-y", "24", "cat"])
+            let pane_p = run_tmux_sock(sock, ["display-message", "-p", "-t", "p1", "#{pane_id}"]).stdout.trim()
+            let _ = run_tmux_sock(sock, ["send-keys", "-t", pane_p.clone(), "-l", "Do you want to proceed?"])
+            check(wait_for_screen(sock, pane_p, "proceed?", 3000i64), "dialog painted")
+            let keys = try { fleet.state.resolve_permit_keys(pane_p, "claude", .Approve)? } catch { _ => [] }
+            check(keys.len() == 1u64 && keys[0u64] == "1", "claude default approve key is 1")
+            let _ = try { fleet.tmux.send_key_names(pane_p, keys.view_of())? } catch { _ => () }
+            check(wait_for_screen(sock, pane_p, "proceed?1", 3000i64), "approve key delivered")
+        }
+        cleanup_tmux(sock, root)
+    }
+}
+
+test "real tmux: send_keys preserves user buffers and cleans up on failure" {
+    provide { std.sys.Host } {
+        if !has_tmux() { return }
+        let (root, sock, _pid, tmux_env) = start_private_tmux("fleet-blood-send")
+        let patch = make_env_patch(tmux_env, root)
+        provide { std.sys.Env.Overlay(patch) } {
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "s1", "-x", "80", "-y", "24", "cat"])
+            let pane = run_tmux_sock(sock, ["display-message", "-p", "-t", "s1", "#{pane_id}"]).stdout.trim()
+            let _ = run_tmux_sock(sock, ["set-buffer", "-b", "user-buffer", "saved cafe"])
+            let _ = run_tmux_sock(sock, ["set-buffer", "default text"])
+            let before = run_tmux_sock(sock, ["list-buffers", "-F", "#{buffer_name}"]).stdout.trim()
+
+            let ok1 = try { fleet.tmux.send_keys(pane, "first line\nsecond line")?; true } catch { _ => false }
+            check(ok1, "send_keys succeeded")
+            let ok2 = try { fleet.tmux.send_keys(pane, "")?; true } catch { _ => false }
+            check(ok2, "empty send_keys succeeded")
+            check_eq_str(run_tmux_sock(sock, ["list-buffers", "-F", "#{buffer_name}"]).stdout.trim(), before)
+            check_eq_str(run_tmux_sock(sock, ["show-buffer"]).stdout, "default text")
+            check_eq_str(run_tmux_sock(sock, ["show-buffer", "-b", "user-buffer"]).stdout, "saved cafe")
+
+            // Failed paste cleans up its own temp buffer without touching existing buffers
+            let failed_msg: Option<str> = try {
+                fleet.tmux.send_keys("%999999", "undeliverable")?
+                .None
+            } catch {
+                fleet.tmux.TmuxError { message } => .Some(message)
+            }
+            check(failed_msg is .Some(m) && m.contains("can't find pane: %999999"), "missing pane error surfaced")
+            check_eq_str(run_tmux_sock(sock, ["list-buffers", "-F", "#{buffer_name}"]).stdout.trim(), before)
+            check_eq_str(run_tmux_sock(sock, ["show-buffer", "-b", "user-buffer"]).stdout, "saved cafe")
+
+            // Copy-mode named arrow navigates copy mode without dismissing it
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "cm", "-x", "80", "-y", "24", "sh", "-c", "seq 1 80; sleep 60"])
+            let cm_pane = run_tmux_sock(sock, ["display-message", "-p", "-t", "cm", "#{pane_id}"]).stdout.trim()
+            check(wait_for_screen(sock, cm_pane, "80", 3000i64), "history printed")
+            let _ = run_tmux_sock(sock, ["copy-mode", "-t", cm_pane.clone()])
+            let before_y = std.num.parse_u64(
+                run_tmux_sock(sock, ["display-message", "-p", "-t", cm_pane.clone(), "#{copy_cursor_y}"]).stdout.trim(),
+            ) ?? 0u64
+            check(before_y > 0u64, "copy cursor below top")
+            let _ = try { fleet.tmux.send_raw_key(cm_pane, b"\x1b[A", .None)? } catch { _ => () }
+            check_eq_str(
+                run_tmux_sock(sock, ["display-message", "-p", "-t", cm_pane.clone(), "#{pane_in_mode}"]).stdout.trim(),
+                "1",
+            )
+            let after_y = std.num.parse_u64(
+                run_tmux_sock(sock, ["display-message", "-p", "-t", cm_pane.clone(), "#{copy_cursor_y}"]).stdout.trim(),
+            ) ?? 0u64
+            check_eq_u64(after_y, before_y - 1u64)
+        }
+        cleanup_tmux(sock, root)
+    }
+}
+
+test "real tmux: verify_pane_state hook correction preserves ownership and ignores drifted replacements" {
+    provide { std.sys.Host } {
+        if !has_tmux() { return }
+        let (root, sock, server_str, tmux_env) = start_private_tmux("fleet-blood-correct")
+        let server_pid = std.num.parse_u64(server_str) ?? 0u64
+        let loser_dir = "$root/loser"
+        let winner_dir = "$root/winner"
+        let _ = try { std.sys.Fs.make_dir_all(loser_dir.clone())? } catch { _ => () }
+        let _ = try { std.sys.Fs.make_dir_all(winner_dir.clone())? } catch { _ => () }
+
+        let patch = make_env_patch(tmux_env, root)
+        provide { std.sys.Env.Overlay(patch) } {
+            // Case 1: scraped correction updates the winning hook instead of promoting a losing dir
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "agent", "-x", "100", "-y", "35", "cat"])
+            let pane = run_tmux_sock(sock, ["display-message", "-p", "-t", "agent", "#{pane_id}"]).stdout.trim()
+            let _ = run_tmux_sock(sock, ["send-keys", "-t", pane.clone(), "-l", "Do you want to proceed? [y/n]"])
+            check(wait_for_screen(sock, pane, "[y/n]", 3000i64), "prompt painted")
+
+            let dirs = [
+                fleet.agents.AgentDir { name: "claude", status_dir: loser_dir.clone() },
+                fleet.agents.AgentDir { name: "codex", status_dir: winner_dir.clone() },
+            ]
+            let now = now_sec()
+            write_status(loser_dir, pane, "agent", "working", now - 100i64, .Some(server_pid), .Some("Old agent"))
+            write_status(winner_dir, pane, "agent", "working", now - 1i64, .Some(server_pid), .Some("Current agent"))
+            let num = pane[1u64..pane.len()].clone()
+            let loser_file = "$loser_dir/$num.status"
+            let winner_file = "$winner_dir/$num.status"
+            let before_loser = try { std.sys.Fs.read_text(loser_file.clone())? } catch { _ => "" }
+
+            let eng = fleet.state.RefreshEngine.new()
+            let pre = eng.refresh_states_with(
+                fleet.tmux.list_panes_result(),
+                fleet.state.read_all_status_dirs(dirs).view_of(),
+            )
+            let .Some(st) = find_pane_state(pre.view_of(), pane) else {
+                cleanup_tmux(sock, root)
+                check(false, "pre state found")
+                return
+            }
+            check_eq_str(st.agent_type, "codex")
+            st.status = .Busy
+            eng.verify_pane_state(st, dirs)
+
+            let after_loser = try { std.sys.Fs.read_text(loser_file.clone())? } catch { _ => "" }
+            check_eq_str(after_loser, before_loser)
+            let after_winner = try { std.sys.Fs.read_text(winner_file.clone())? } catch { _ => "" }
+            check(after_winner.contains("\"permit\""), "winner hook corrected to permit")
+
+            // Case 2: correction compares scrape with a winner published after the displayed row
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "drift", "-x", "100", "-y", "35", "cat"])
+            let dpane = run_tmux_sock(sock, ["display-message", "-p", "-t", "drift", "#{pane_id}"]).stdout.trim()
+            let _ = run_tmux_sock(sock, ["send-keys", "-t", dpane.clone(), "-l", "esc to interrupt"])
+            check(wait_for_screen(sock, dpane, "esc to interrupt", 3000i64), "working hint painted")
+
+            let old_dir = "$root/old"
+            let new_dir = "$root/new"
+            let _ = try { std.sys.Fs.make_dir_all(old_dir.clone())? } catch { _ => () }
+            let _ = try { std.sys.Fs.make_dir_all(new_dir.clone())? } catch { _ => () }
+            let ddirs = [
+                fleet.agents.AgentDir { name: "codex", status_dir: old_dir.clone() },
+                fleet.agents.AgentDir { name: "codex", status_dir: new_dir.clone() },
+            ]
+            write_status(old_dir, dpane, "drift", "working", now - 10i64, .Some(server_pid), .Some("Same agent"))
+            let dnum = dpane[1u64..dpane.len()].clone()
+            let old_file = "$old_dir/$dnum.status"
+            let new_file = "$new_dir/$dnum.status"
+            let before_old = try { std.sys.Fs.read_text(old_file.clone())? } catch { _ => "" }
+            let dpre = eng.refresh_states_with(
+                fleet.tmux.list_panes_result(),
+                fleet.state.read_all_status_dirs(ddirs).view_of(),
+            )
+            let .Some(dst) = find_pane_state(dpre.view_of(), dpane) else {
+                cleanup_tmux(sock, root)
+                check(false, "dpre state found")
+                return
+            }
+            dst.status = .Busy
+            // Another status directory becomes the winner after this row was drawn.
+            write_status(new_dir, dpane, "drift", "permit", now - 1i64, .Some(server_pid), .Some("Same agent"))
+            eng.verify_pane_state(dst, ddirs)
+
+            let after_old = try { std.sys.Fs.read_text(old_file.clone())? } catch { _ => "" }
+            check_eq_str(after_old, before_old)
+            let after_new = try { std.sys.Fs.read_text(new_file.clone())? } catch { _ => "" }
+            check(after_new.contains("\"working\""), "drifted newer winner corrected to working")
+
+            // Case 3: correction leaves a replacement hook untouched when it wins during capture
+            let _ = run_tmux_sock(sock, ["new-session", "-d", "-s", "race", "-x", "100", "-y", "35", "cat"])
+            let rpane = run_tmux_sock(sock, ["display-message", "-p", "-t", "race", "#{pane_id}"]).stdout.trim()
+            let _ = run_tmux_sock(sock, ["send-keys", "-t", rpane.clone(), "-l", "Do you want to proceed? [y/n]"])
+            check(wait_for_screen(sock, rpane, "[y/n]", 3000i64), "race prompt painted")
+            let codex_dir = "$root/rcodex"
+            let claude_dir = "$root/rclaude"
+            let bin_dir = "$root/rbin"
+            let _ = try { std.sys.Fs.make_dir_all(codex_dir.clone())? } catch { _ => () }
+            let _ = try { std.sys.Fs.make_dir_all(claude_dir.clone())? } catch { _ => () }
+            let _ = try { std.sys.Fs.make_dir_all(bin_dir.clone())? } catch { _ => () }
+            let rdirs = [
+                fleet.agents.AgentDir { name: "codex", status_dir: codex_dir.clone() },
+                fleet.agents.AgentDir { name: "claude", status_dir: claude_dir.clone() },
+            ]
+            write_status(codex_dir, rpane, "race", "working", now - 10i64, .Some(server_pid), .None)
+            let rnum = rpane[1u64..rpane.len()].clone()
+            let codex_file = "$codex_dir/$rnum.status"
+            let claude_file = "$claude_dir/$rnum.status"
+            let next_file = "$root/next-hook"
+            let before_codex = try { std.sys.Fs.read_text(codex_file.clone())? } catch { _ => "" }
+            let replacement = "{\"pane\":\"$rpane\",\"session\":\"race\",\"state\":\"question\",\"tool\":\"\",\"ts\":$now,\"tmux_pid\":$server_pid}"
+            let _ = try { std.sys.write_text(next_file.clone(), replacement.clone())? } catch { _ => () }
+            let real_tmux_cmd = std.sys.Command {
+                program: "which",
+                args: ["tmux"],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            }
+            let real_tmux = try { std.sys.Process.run_status(real_tmux_cmd)?.stdout.trim() } catch { _ => "/usr/bin/tmux" }
+            let wrapper = "$bin_dir/tmux"
+            let script = "#!/bin/sh\nif [ \"$1\" = capture-pane ]; then cp \"$next_file\" \"$claude_file\"; fi\nexec \"$real_tmux\" \"$@\"\n"
+            let _ = try { std.sys.write_text(wrapper.clone(), script)? } catch { _ => () }
+            let chmod_cmd = std.sys.Command {
+                program: "chmod",
+                args: ["+x", wrapper.clone()],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0u64,
+            }
+            let _ = try { let _ = std.sys.Process.run_status(chmod_cmd)?; () } catch { _ => () }
+
+            let rpre = eng.refresh_states_with(
+                fleet.tmux.list_panes_result(),
+                fleet.state.read_all_status_dirs(rdirs).view_of(),
+            )
+            let .Some(rst) = find_pane_state(rpre.view_of(), rpane) else {
+                cleanup_tmux(sock, root)
+                check(false, "rpre state found")
+                return
+            }
+            let race_patch = try {
+                std.sys.EnvPatch.new().set("FLEET_TMUX_BIN", wrapper)?
+            } catch {
+                _ => std.sys.EnvPatch.new()
+            }
+            provide { std.sys.Env.Overlay(race_patch) } {
+                eng.verify_pane_state(rst, rdirs)
+            }
+            let after_codex = try { std.sys.Fs.read_text(codex_file.clone())? } catch { _ => "" }
+            let after_claude = try { std.sys.Fs.read_text(claude_file.clone())? } catch { _ => "" }
+            check_eq_str(after_codex, before_codex)
+            check_eq_str(after_claude, replacement)
+            let rafter = eng.refresh_states_with(
+                fleet.tmux.list_panes_result(),
+                fleet.state.read_all_status_dirs(rdirs).view_of(),
+            )
+            let .Some(rfinal) = find_pane_state(rafter.view_of(), rpane) else {
+                cleanup_tmux(sock, root)
+                check(false, "rafter state found")
+                return
+            }
+            check_eq_str(rfinal.agent_type, "claude")
+        }
+        cleanup_tmux(sock, root)
+    }
+}

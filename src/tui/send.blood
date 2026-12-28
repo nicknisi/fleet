@@ -1,0 +1,33 @@
+namespace fleet.tui
+
+@derive(Eq, Show)
+pub struct SendCheck {
+    pub ok: bool,
+    pub reason: str,
+}
+
+pub fn can_send_to(state: fleet.state.AgentState) -> SendCheck {
+    match state.status {
+        .Idle | .Done | .Shell => SendCheck { ok: true, reason: "" },
+        .Busy => SendCheck { ok: false, reason: "Agent is busy" },
+        .Permit => SendCheck { ok: false, reason: "Agent has a permission prompt" },
+        .Question => SendCheck { ok: false, reason: "Agent is asking a question" },
+        .Down => SendCheck { ok: false, reason: "No live process" },
+    }
+}
+
+pub fn render_send_mode(state: fleet.state.AgentState, buffer: str, cols: u64, c: fleet.terminal.ColorConfig) -> Vec<str> {
+    let lines: Vec<str> = []
+    let check = can_send_to(state)
+    lines.push("${c.bold()}Send to ${state.pane_id}: ${state.session}${c.reset()}")
+    lines.push("")
+    if !check.ok {
+        lines.push("${c.red()}Cannot send: ${check.reason}${c.reset()}")
+        lines.push("${c.gray()}Draft retained. Esc to cancel${c.reset()}")
+    } else {
+        lines.push("${c.gray()}Type your prompt, Enter to send, Esc to cancel${c.reset()}")
+    }
+    lines.push("")
+    lines.push(fleet.terminal.truncate_ansi("${c.cyan()}> ${c.reset()}${buffer}█", cols))
+    lines
+}

@@ -1,0 +1,43 @@
+namespace fleet.terminal
+
+test "ColorConfig defaults to Mocha dark and swaps to Latte light" {
+    let c = ColorConfig.default_dark(true)
+    assert c.mode == .Some(.Dark)
+    assert c.palette.permit == ThemeColor.Rgb { r: 243u8, g: 139u8, b: 168u8 }
+    assert c.palette.question == c.palette.permit
+    assert c.palette.busy == ThemeColor.Rgb { r: 249u8, g: 226u8, b: 175u8 }
+    assert c.palette.idle == ThemeColor.Rgb { r: 147u8, g: 153u8, b: 178u8 }
+
+    c.set_theme_mode(.Light)
+    assert c.mode == .Some(.Light)
+    assert c.palette.permit == ThemeColor.Rgb { r: 210u8, g: 15u8, b: 57u8 }
+    assert c.palette.done == ThemeColor.Rgb { r: 64u8, g: 160u8, b: 43u8 }
+    assert c.palette.busy == ThemeColor.Rgb { r: 163u8, g: 103u8, b: 20u8 }
+    assert c.palette.idle == ThemeColor.Rgb { r: 108u8, g: 111u8, b: 133u8 }
+    assert c.palette.shell == ThemeColor.Rgb { r: 156u8, g: 160u8, b: 176u8 }
+    assert c.palette.down == ThemeColor.Rgb { r: 188u8, g: 192u8, b: 204u8 }
+    assert c.sel_bg() == "\x1b[48;2;204;208;218m"
+}
+
+test "ColorConfig custom palette mixes ANSI and RGB" {
+    let c = ColorConfig.default_dark(true)
+    let pal = StatePalette {
+        permit: ThemeColor.Ansi { code: 33u8 },
+        question: ThemeColor.Rgb { r: 203u8, g: 166u8, b: 247u8 },
+        done: ThemeColor.Ansi { code: 32u8 },
+        busy: ThemeColor.Rgb { r: 250u8, g: 179u8, b: 135u8 },
+        idle: ThemeColor.Ansi { code: 34u8 },
+        shell: ThemeColor.Ansi { code: 90u8 },
+        down: ThemeColor.Rgb { r: 69u8, g: 71u8, b: 90u8 },
+    }
+    c.set_state_palette(pal)
+    assert c.mode.is_none()
+    assert c.palette.permit == ThemeColor.Ansi { code: 33u8 }
+    assert c.palette.question == ThemeColor.Rgb { r: 203u8, g: 166u8, b: 247u8 }
+}
+
+test "serialize_theme_color emits sequences or empty when disabled" {
+    assert serialize_theme_color(ThemeColor.Ansi { code: 94u8 }, true) == "\x1b[94m"
+    assert serialize_theme_color(ThemeColor.Rgb { r: 203u8, g: 166u8, b: 247u8 }, true) == "\x1b[38;2;203;166;247m"
+    assert serialize_theme_color(ThemeColor.Ansi { code: 94u8 }, false) == ""
+}

@@ -1,0 +1,102 @@
+namespace fleet.agents
+
+@derive(Eq, Show)
+pub struct AgentDir {
+    pub name: str,
+    pub status_dir: str,
+}
+
+pub fn claude_status_dir(home: str) -> str {
+    std.path.join(std.path.join(home, ".cache"), "claude-status")
+}
+
+pub fn codex_status_dir(home: str) -> str {
+    std.path.join(std.path.join(home, ".cache"), "codex-status")
+}
+
+pub fn pi_status_dir(home: str) -> str {
+    std.path.join(std.path.join(home, ".cache"), "pi-status")
+}
+
+priv fn expand_leading_tilde(path: str, home: str) -> str {
+    if path.starts_with("~") {
+        let tail = path[1u64..path.len()]
+        "$home$tail"
+    } else {
+        path.clone()
+    }
+}
+
+priv fn expand_leading_home_var(path: str, home: str) -> str {
+    if path.starts_with("$$HOME") {
+        let tail = path[5u64..path.len()]
+        "$home$tail"
+    } else {
+        path.clone()
+    }
+}
+
+pub fn load_agent_dirs_from(config_dir: str, home: str) -> Vec<AgentDir> needs { std.sys.Fs } {
+    let new_config = std.path.join(std.path.join(config_dir, "fleet"), "agents.json")
+    if std.sys.Fs.exists(new_config) ?? false {
+        if (try { Option.Some(std.sys.Fs.read_text(new_config)?) } catch { _ => .None }) is .Some(raw) {
+            if fleet.json.parse(raw) is .Some(parsed) {
+                if parsed.get_view("agents") is .Some(agents_val) && agents_val.is_array() {
+                    let count = agents_val.len()
+                    if count == 0u64 { return [] }
+                    let valid: Vec<AgentDir> = []
+                    for i in 0u64..count {
+                        if agents_val.at_view(i) is .Some(entry) && entry.is_object() {
+                            if fleet.json.get_str(entry, "name") is .Some(name)
+                                && fleet.json.get_str(entry, "statusDir") is .Some(sdir)
+                            {
+                                valid.push(AgentDir {
+                                    name,
+                                    status_dir: expand_leading_tilde(sdir, home),
+                                })
+                            }
+                        }
+                    }
+                    if !valid.is_empty() { return valid }
+                }
+            }
+        }
+    }
+
+    let legacy_config = std.path.join(std.path.join(config_dir, "agent-status"), "agents.conf")
+    if std.sys.Fs.exists(legacy_config) ?? false {
+        if (try { Option.Some(std.sys.Fs.read_text(legacy_config)?) } catch { _ => .None }) is .Some(content) {
+            let dirs: Vec<AgentDir> = []
+            for line in content.split("\n") {
+                let trimmed = line.trim()
+                if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+                let eq_idx = trimmed.find("=") catch { _ => continue }
+                let name = trimmed[0u64..eq_idx].trim()
+                let dir = expand_leading_home_var(trimmed[(eq_idx + 1u64)..trimmed.len()].trim(), home)
+                dirs.push(AgentDir { name, status_dir: dir })
+            }
+            if !dirs.is_empty() { return dirs }
+        }
+    }
+
+    let fallback: Vec<AgentDir> = []
+    let claude = claude_status_dir(home)
+    if std.sys.Fs.exists(claude) ?? false {
+        fallback.push(AgentDir { name: "claude", status_dir: claude })
+    }
+    let codex = codex_status_dir(home)
+    if std.sys.Fs.exists(codex) ?? false {
+        fallback.push(AgentDir { name: "codex", status_dir: codex })
+    }
+    let pi = pi_status_dir(home)
+    if std.sys.Fs.exists(pi) ?? false {
+        fallback.push(AgentDir { name: "pi", status_dir: pi })
+    }
+    fallback
+}
+
+pub fn load_agent_dirs() -> Vec<AgentDir> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config_dir = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    load_agent_dirs_from(config_dir, home)
+}

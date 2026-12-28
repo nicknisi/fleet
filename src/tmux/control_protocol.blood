@@ -1,0 +1,137 @@
+namespace fleet.tmux
+
+@derive(Eq, Show)
+pub enum ProtocolEvent {
+    Block { tag: str, body: str, is_error: bool, is_client: bool },
+    Wake { reason: str },
+    Exit,
+    Notification { line: str },
+}
+
+priv fn is_wake_notification(line: str) -> bool {
+    line.starts_with("%window-pane-changed")
+        || line.starts_with("%session-window-changed")
+        || line.starts_with("%session-changed")
+        || line.starts_with("%client-session-changed")
+        || line.starts_with("%layout-change")
+}
+
+/// Extract `<num>` and `<flags>` (fields 1 and 2) from `"<time> <num> <flags>"`.
+priv fn block_header(rest: str) -> (str, str) {
+    let n = rest.len()
+    let i: u64 = 0u64
+    // Skip leading whitespace
+    while i < n && (rest.byte(i) == 0x20u8 || rest.byte(i) == 0x09u8) { i += 1u64 }
+    // Skip field 0 (time)
+    while i < n && rest.byte(i) != 0x20u8 && rest.byte(i) != 0x09u8 { i += 1u64 }
+    // Skip separator whitespace
+    while i < n && (rest.byte(i) == 0x20u8 || rest.byte(i) == 0x09u8) { i += 1u64 }
+    let tag_start = i
+    while i < n && rest.byte(i) != 0x20u8 && rest.byte(i) != 0x09u8 { i += 1u64 }
+    let tag = if i > tag_start { rest[tag_start..i].clone() } else { "" }
+    // Skip separator whitespace
+    while i < n && (rest.byte(i) == 0x20u8 || rest.byte(i) == 0x09u8) { i += 1u64 }
+    let flags_start = i
+    while i < n && rest.byte(i) != 0x20u8 && rest.byte(i) != 0x09u8 { i += 1u64 }
+    let flags = if i > flags_start { rest[flags_start..i].clone() } else { "" }
+    (tag, flags)
+}
+
+priv fn block_tag(rest: str) -> str {
+    block_header(rest).0
+}
+
+priv fn try_begin(line: str) -> Option<(str, bool)> {
+    if !line.starts_with("%begin ") { return .None }
+    let (tag, flags) = block_header(line[7u64..line.len()])
+    .Some((tag, flags != "0"))
+}
+
+@derive(Copy, Eq)
+priv enum BlockTerm {
+    End,
+    Error,
+}
+
+priv fn try_terminator(line: str, tag: str) -> Option<BlockTerm> {
+    if line.starts_with("%end ") {
+        if block_tag(line[5u64..line.len()]) == tag { return .Some(.End) }
+        return .None
+    }
+    if line.starts_with("%error ") {
+        if block_tag(line[7u64..line.len()]) == tag { return .Some(.Error) }
+        return .None
+    }
+    .None
+}
+
+priv struct OpenBlock {
+    tag: str,
+    is_client: bool,
+    body: Vec<str>,
+}
+
+pub struct ControlProtocol {
+    priv pending: str = "",
+    priv open: Option<OpenBlock> = .None,
+}
+
+pub fn ControlProtocol.new() -> ControlProtocol {
+    ControlProtocol { pending: "", open: .None }
+}
+
+priv fn process_line(mut p: ControlProtocol, line: str, mut out: Vec<ProtocolEvent>) {
+    if p.open is .Some(blk) {
+        if try_terminator(line, blk.tag) is .Some(term) {
+            let taken = std.mem.take(mut p.open)
+            if taken is .Some(done) {
+                out.push(ProtocolEvent.Block {
+                    tag: done.tag,
+                    body: std.text.join(done.body, "\n"),
+                    is_error: term == .Error,
+                    is_client: done.is_client,
+                })
+            }
+            return
+        }
+        // Append line to open block body
+        let taken = std.mem.take(mut p.open)
+        if taken is .Some(cur) {
+            cur.body.push(line.clone())
+            p.open = .Some(move cur)
+        }
+        return
+    }
+
+    if try_begin(line) is .Some(hdr) {
+        p.open = .Some(OpenBlock { tag: hdr.0, is_client: hdr.1, body: [] })
+        return
+    }
+    if line.starts_with("%exit") {
+        out.push(.Exit)
+        return
+    }
+    if is_wake_notification(line) {
+        out.push(ProtocolEvent.Wake { reason: line.clone() })
+        return
+    }
+    out.push(ProtocolEvent.Notification { line: line.clone() })
+}
+
+pub fn ControlProtocol.feed(mut p: ControlProtocol, chunk: str) -> Vec<ProtocolEvent> {
+    p.pending.push(chunk)
+    let events: Vec<ProtocolEvent> = []
+    let pos: u64 = 0u64
+    let n = p.pending.len()
+    while pos < n {
+        let nl = p.pending.find_from("\n", pos) catch { _ => break }
+        let line_end = if nl > pos && p.pending.byte(nl - 1u64) == 0x0du8 { nl - 1u64 } else { nl }
+        let line = p.pending[pos..line_end].clone()
+        process_line(mut p, line, mut events)
+        pos = nl + 1u64
+    }
+    if pos > 0u64 {
+        p.pending = p.pending[pos..n].clone()
+    }
+    events
+}

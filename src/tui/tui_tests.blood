@@ -1,0 +1,133 @@
+namespace fleet.tui
+
+test "TuiApp urgency sorting, filtering, selection stability, and repo-group toggle" {
+    let app = TuiApp.new()
+    let s1 = fleet.state.AgentState {
+        pane_id: "%1", pane_num: 1u64, pane_pid: .Some(100u64), session: "b-sess", window: "main", window_id: "@1",
+        status: .Idle, agent_type: "claude",
+    }
+    let s2 = fleet.state.AgentState {
+        pane_id: "%2", pane_num: 2u64, pane_pid: .Some(200u64), session: "a-sess", window: "dev", window_id: "@2",
+        status: .Permit, agent_type: "codex",
+    }
+    let s3 = fleet.state.AgentState {
+        pane_id: "%3", pane_num: 3u64, pane_pid: .Some(300u64), session: "sh-sess", window: "zsh", window_id: "@3",
+        status: .Shell, agent_type: "",
+    }
+    app.update_states([s1.clone(), s2, s3])
+    let vis = app.visible_states()
+    assert vis.len() == 2u64
+    assert vis[0u64].pane_id == "%2" && vis[1u64].pane_id == "%1"
+    assert app.shell_count() == 1u64
+
+    app.move_down()
+    assert app.selected_state() == .Some(s1.clone())
+
+    app.set_filter("a-sess")
+    assert app.visible_states().len() == 1u64
+    app.clear_filter()
+    assert app.visible_states().len() == 2u64
+}
+
+test "AnswerInput stops at submit, skip, option digits, and preserves bracketed paste" {
+    let ai = AnswerInput.new("codex")
+    let p1 = ai.prefix(b"hello\rworld", .Editing)
+    assert std.text.from_utf8(p1)? == "hello\r"
+
+    let p2 = ai.prefix(b"\x1dextra", .Options)
+    assert p2.len() == 1u64 && p2[0u64] == 0x1du8
+
+    let p3 = ai.prefix(b"2rest", .Options)
+    assert std.text.from_utf8(p3)? == "2"
+
+    let p4 = ai.prefix(b"\x1b[200~a\rb\x1b[201~c", .Editing)
+    assert std.text.from_utf8(p4)? == "\x1b[200~a\rb\x1b[201~c"
+}
+
+test "question_kind recognizes Claude question/review and Codex queued/async forms" {
+    let claude_q = [
+        "Which option?",
+        "❯ 1. Yes",
+        "  2. Chat about this",
+        "Enter to select · ↑/↓ to navigate · Esc to cancel",
+    ]
+    assert question_kind("claude", claude_q) == .Some(.Form)
+
+    let claude_review = [
+        "Review your answers",
+        "● Pick one",
+        "→ Yes",
+        "❯ 1. Submit answers",
+        "  2. Cancel",
+    ]
+    assert question_kind("claude", claude_review) == .Some(.Form)
+
+    let codex_queued = [
+        "• Queued follow-up inputs",
+        "? 1 question · 10s",
+        "shift + ← to answer",
+        "› Ask Codex...",
+    ]
+    assert question_kind("codex", codex_queued) == .Some(.Queued)
+
+    let codex_async = [
+        "Question 1/1",
+        "  enter submit  ^] skip  shift+→ main prompt",
+    ]
+    assert question_kind("codex", codex_async) == .Some(.Form)
+}
+
+test "split_glyph, render_at, and input_batch_guard" {
+    let a = fleet.state.AgentState {
+        pane_id: "%1", pane_num: 1u64, session: "s", window: "w", window_id: "@1",
+        pane_left: .Some(0u64), pane_top: .Some(0u64), status: .Busy, agent_type: "claude",
+    }
+    let b = fleet.state.AgentState {
+        pane_id: "%2", pane_num: 2u64, session: "s", window: "w", window_id: "@1",
+        pane_left: .Some(80u64), pane_top: .Some(0u64), status: .Idle, agent_type: "codex",
+    }
+    assert split_glyph(a, [a.clone(), b.clone()]) == "◧"
+    assert split_glyph(b, [a.clone(), b.clone()]) == "◨"
+
+    let app = TuiApp.new()
+    app.update_states([a.clone(), b.clone()])
+    let c = fleet.terminal.ColorConfig.default_dark(false)
+    let frame = render_at(app, fleet.terminal.TerminalSize { rows: 20u64, cols: 80u64 }, 100i64, c)
+    assert frame.contains("fleet") && frame.contains("2 agents")
+
+    // Narrow sidebar uses card layout
+    let card_frame = render_at(app, fleet.terminal.TerminalSize { rows: 20u64, cols: 34u64 }, 100i64, c)
+    assert card_frame.contains("? help") && card_frame.contains("◧")
+
+    // Ctrl-C quits immediately even with actionError
+    app.action_error = .Some("oops")
+    assert input_batch_guard(mut app, b"\x03")
+    assert app.should_quit
+}
+
+test "coalesced keys entering passthrough stop batch before trailing shortcut keys" {
+    let a = fleet.state.AgentState {
+        pane_id: "%1", pane_num: 1u64, pane_pid: .Some(100u64), session: "agent", window: "w", window_id: "@1",
+        status: .Idle, agent_type: "codex",
+    }
+    let app = TuiApp.new()
+    app.update_states([a])
+    let keys = fleet.terminal.parse_key_events(b"ixy")
+    assert keys.len() == 3u64
+    let dispatched: u64 = 0u64
+    for k in keys {
+        let was_live = app.is_live()
+        dispatched += 1u64
+        if k is .Char { ch } && ch == "i" {
+            app.enter_passthrough()
+        } else if k is .Char { ch } && ch == "x" {
+            app.enter_kill_confirm()
+        } else if k is .Char { ch } && ch == "q" {
+            app.should_quit = true
+        }
+        if !was_live && app.is_live() { break }
+    }
+    assert dispatched == 1u64
+    assert app.mode == .Passthrough
+    assert !app.should_quit
+}

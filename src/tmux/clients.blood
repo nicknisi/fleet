@@ -1,0 +1,78 @@
+namespace fleet.tmux
+
+pub struct ClientFocus {
+    pub focused_panes: Set<str>,
+    pub active_pane_id: Option<str>,
+}
+
+priv struct ClientRow {
+    activity: i64,
+    pane: str,
+    focused: bool,
+}
+
+priv fn flags_contain(flags: str, needle: str) -> bool {
+    for part in flags.split(",") {
+        if part == needle { return true }
+    }
+    false
+}
+
+pub fn parse_clients(rows: str, focus_events: bool) -> ClientFocus {
+    let parsed: Vec<ClientRow> = []
+    for line in rows.split("\n") {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 6u64 { continue }
+        let activity_str = parts[0u64].trim()
+        if activity_str.is_empty() { continue }
+        let activity = std.num.parse_i64(activity_str) catch { _ => continue }
+        let pane = parts[3u64].clone()
+        let flag_parts: Vec<str> = []
+        for i in 5u64..parts.len() {
+            flag_parts.push(parts[i].clone())
+        }
+        let flags = std.text.join(flag_parts, "\t")
+        if flags_contain(flags, "control-mode") { continue }
+        let focused = flags_contain(flags, "focused")
+        parsed.push(ClientRow { activity, pane: move pane, focused })
+    }
+
+    let focused_panes: Set<str> = Set.new()
+    for row in parsed {
+        if !focus_events || row.focused {
+            let _ = focused_panes.insert(row.pane.clone())
+        }
+    }
+
+    let active_pane_id: Option<str> = .None
+    let has_max = false
+    let max_activity: i64 = 0i64
+    for row in parsed {
+        if !has_max || row.activity > max_activity {
+            has_max = true
+            max_activity = row.activity
+            active_pane_id = .Some(row.pane.clone())
+        }
+    }
+
+    ClientFocus {
+        focused_panes: move focused_panes,
+        active_pane_id: move active_pane_id,
+    }
+}
+
+pub fn read_client_focus() -> ClientFocus needs { std.sys.Env, std.sys.Process } {
+    let .Some(out) = tmux_or_null([
+        "list-clients",
+        "-F",
+        "#{client_activity}\t#{client_name}\t#{session_id}\t#{pane_id}\t#{pane_title}\t#{client_flags}",
+    ]) else {
+        return ClientFocus { focused_panes: Set.new(), active_pane_id: .None }
+    }
+    let focus_events = match get_tmux_option("focus-events") {
+        .Some("on") => true,
+        _ => false,
+    }
+    parse_clients(out, focus_events)
+}

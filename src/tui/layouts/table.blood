@@ -1,0 +1,123 @@
+namespace fleet.tui
+
+@derive(Copy, Eq, Show)
+pub struct ColumnWidths {
+    pub name: u64,
+    pub detail: u64,
+    pub branch: u64,
+}
+
+priv fn table_name_cell(state: fleet.state.AgentState, grouped: bool) -> str {
+    let lbl = agent_row_label(state, grouped)
+    if grouped { "  $lbl" } else { lbl }
+}
+
+pub fn compute_column_widths(rows: [DashboardRow], cols: u64) -> ColumnWidths {
+    let name: u64 = 0u64
+    for row in rows {
+        if row is .Agent { state, grouped } {
+            let w = fleet.terminal.visible_length(table_name_cell(state, grouped))
+            if w > name { name = w }
+        }
+    }
+    let cols_i = cols.to_i64()
+    let name_i = name.to_i64()
+    let branch_i: i64 = 12i64
+    let detail_i = cols_i - 11i64 - name_i - branch_i
+    if detail_i < 8i64 {
+        branch_i = 0i64
+        detail_i = cols_i - 9i64 - name_i
+    }
+    if detail_i < 8i64 {
+        detail_i = 8i64
+        let rem = cols_i - 9i64 - detail_i
+        name_i = if rem > 1i64 { rem } else { 1i64 }
+    }
+    ColumnWidths {
+        name: name_i.to_u64(),
+        detail: detail_i.to_u64(),
+        branch: branch_i.to_u64(),
+    }
+}
+
+priv fn strip_dev_prefix(project: str) -> str {
+    let prefix = "~/Developer/"
+    if project.starts_with(prefix) {
+        project[prefix.len()..project.len()].clone()
+    } else {
+        project.clone()
+    }
+}
+
+priv fn pad_age_4(age: str) -> str {
+    let len = std.text.char_count(age)
+    if len >= 4u64 { age.clone() } else { "$age${fleet.terminal.repeat_char(" ", 4u64 - len)}" }
+}
+
+pub fn build_table_lines(app: TuiApp, cols: u64, now_secs: i64, c: fleet.terminal.ColorConfig) -> LayoutLines {
+    let rows = app.dashboard_rows()
+    let widths = compute_column_widths(rows.view_of(), cols)
+    let selected_pane: Option<str> = match app.selected_state() {
+        .Some(s) => .Some(s.pane_id),
+        .None => .None,
+    }
+    let lines: Vec<str> = []
+    let states: Vec<Option<fleet.state.AgentState>> = []
+
+    for row in rows {
+        match row {
+            .Header { label, count, aggregate, .. } => {
+                let display = fleet.state.status_display(aggregate)
+                let color = get_state_color(aggregate, c)
+                let line = "  $color${display.icon}${c.reset()} ${c.bold()}$label${c.reset()} ${c.dim()}· $count agents${c.reset()}"
+                lines.push(fleet.terminal.truncate_ansi(line, cols))
+                states.push(.None)
+            }
+            .Agent { state, grouped } => {
+                let selected = selected_pane == .Some(state.pane_id.clone())
+                let hovered = app.hover_pane_id == .Some(state.pane_id.clone())
+                let st_color = get_state_color(state.status, c)
+                let sel = if selected { "$st_color▌${c.reset()}" } else { " " }
+                let hover_ul = if hovered { c.underline() } else { "" }
+                let name_color = "${agent_name_style(state, c)}$hover_ul"
+                let name = fleet.terminal.pad_ansi(
+                    fleet.terminal.truncate_width(table_name_cell(state, grouped), widths.name),
+                    widths.name,
+                )
+                let detail_raw = strip_dev_prefix(state.project ?? "")
+                let detail = fleet.terminal.pad_ansi(
+                    fleet.terminal.truncate_width(detail_raw, widths.detail),
+                    widths.detail,
+                )
+                let branch_raw = state.branch ?? ""
+                let branch_part: str = if widths.branch > 0u64 {
+                    let bcolor = if !branch_raw.is_empty() && branch_raw != "main" && branch_raw != "master" {
+                        c.purple()
+                    } else {
+                        c.gray()
+                    }
+                    let bpad = fleet.terminal.pad_ansi(
+                        fleet.terminal.truncate_width(branch_raw, widths.branch),
+                        widths.branch,
+                    )
+                    " $bcolor$bpad${c.reset()}"
+                } else {
+                    ""
+                }
+                let age = format_age_secs(state.ts, now_secs)
+                let age_color = get_age_color_at(state.ts, now_secs, c)
+                let port_str = if !state.ports.is_empty() {
+                    " ${c.cyan()}⌁${state.ports[0u64]}${c.reset()}"
+                } else {
+                    ""
+                }
+                let icon = state_icon(state.status, app.spinner_frame, c)
+                let line = "$sel $icon $name_color$name${c.reset()}${c.gray()}$detail${c.reset()}$branch_part $age_color${pad_age_4(age)}${c.reset()}$port_str"
+                lines.push(fleet.terminal.truncate_ansi(line, cols))
+                states.push(.Some(state.clone()))
+            }
+        }
+    }
+
+    LayoutLines { lines: move lines, states: move states }
+}

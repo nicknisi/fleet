@@ -1,0 +1,165 @@
+namespace fleet.cli
+
+pub const WAIT_POLL_MS: u64 = 500u64
+priv const WAIT_USAGE: str = "Usage: fleet wait <selector...> --state <state> [--state <state>...] [--any] [--timeout <seconds>]\n"
+
+pub fn parse_wait_state(input: str) -> Option<fleet.state.AgentStatus> {
+    let lower = to_ascii_lower(input.trim())
+    match lower {
+        "ready" | "done" => .Some(.Done),
+        "waiting" | "permit" => .Some(.Permit),
+        "asking" | "question" => .Some(.Question),
+        "working" | "busy" => .Some(.Busy),
+        "idle" => .Some(.Idle),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ParsedWaitArgs {
+    pub selectors: Vec<str>,
+    pub state_args: Vec<str>,
+    pub timeout_arg: Option<str>,
+    pub any: bool,
+}
+
+pub fn parse_wait_args(args: [str]) -> ParsedWaitArgs {
+    let selectors: Vec<str> = []
+    let state_args: Vec<str> = []
+    let timeout_arg: Option<str> = .None
+    let any = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--state" {
+            if i + 1u64 < args.len() {
+                state_args.push(args[i + 1u64].clone())
+            }
+            i += 2u64
+            continue
+        }
+        if a == "--timeout" {
+            if i + 1u64 < args.len() {
+                timeout_arg = .Some(args[i + 1u64].clone())
+            }
+            i += 2u64
+            continue
+        }
+        if a == "--any" {
+            any = true
+        } else if !a.starts_with("--") {
+            selectors.push(a.clone())
+        }
+        i += 1u64
+    }
+    ParsedWaitArgs {
+        selectors: move selectors,
+        state_args: move state_args,
+        timeout_arg,
+        any,
+    }
+}
+
+pub fn run_wait_live(
+    parsed: ParsedWaitArgs,
+    mut eng: fleet.state.RefreshEngine,
+    dirs: [fleet.agents.AgentDir],
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if parsed.selectors.is_empty() || parsed.state_args.is_empty() {
+        let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(WAIT_USAGE).view_of())? } catch { _ => () }
+        return EXIT_USAGE
+    }
+
+    let targets: Set<fleet.state.AgentStatus> = Set.new()
+    for raw in parsed.state_args {
+        let .Some(st) = parse_wait_state(raw) else {
+            std.sys.Stdio.eprintln("Unknown state '$raw'. Valid: ready|waiting|asking|working|idle")
+            return EXIT_USAGE
+        }
+        let _ = targets.insert(st)
+    }
+
+    let timeout_ms: Option<i64> = match parsed.timeout_arg {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let secs = std.num.parse_f64(trimmed) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("Invalid --timeout '$raw': expected a non-negative number of seconds")
+                    return EXIT_USAGE
+                }
+            }
+            if secs < 0.0 || secs != secs {
+                std.sys.Stdio.eprintln("Invalid --timeout '$raw': expected a non-negative number of seconds")
+                return EXIT_USAGE
+            }
+            .Some((secs * 1000.0).to_i64())
+        }
+        .None => .None,
+    }
+
+    let start_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let deadline_ms: Option<i64> = match timeout_ms {
+        .Some(ms) => .Some(start_ms + ms),
+        .None => .None,
+    }
+    let first_poll = true
+    let seen: Set<str> = Set.new()
+
+    while true {
+        let states = eng.full_refresh_states(dirs, true)
+        if !eng.last_tmux_ok {
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            if deadline_ms is .Some(dl) && now_ms >= dl { return EXIT_TIMEOUT }
+            first_poll = false
+            std.sys.Clock.sleep(std.time.millis(WAIT_POLL_MS.to_i64()))
+            continue
+        }
+
+        let any_satisfied = false
+        let all_satisfied = true
+        let all_missing = true
+        let first_missing_sel: Option<str> = .None
+        let first_missing_desc: Option<str> = .None
+
+        for sel in parsed.selectors {
+            let (m, matches) = fleet.state.resolve_state_selector(sel, states.view_of())
+            let present = !matches.is_empty()
+            if present {
+                let _ = seen.insert(sel.clone())
+                all_missing = false
+            } else if first_missing_sel.is_none() {
+                first_missing_sel = .Some(sel.clone())
+                first_missing_desc = .Some(fleet.state.describe_selector(m.raw, m.kind))
+            }
+            let satisfied = false
+            for st in matches {
+                if targets.contains(st.status) {
+                    satisfied = true
+                    break
+                }
+            }
+            if satisfied { any_satisfied = true }
+            if !satisfied { all_satisfied = false }
+        }
+
+        let reached = if parsed.any { any_satisfied } else { all_satisfied }
+        if reached { return EXIT_OK }
+
+        if first_missing_sel is .Some(msel) && (!parsed.any || all_missing) {
+            let desc = first_missing_desc ?? msel.clone()
+            if first_poll || !seen.contains(msel) {
+                std.sys.Stdio.eprintln("No agents found matching $desc")
+            } else {
+                std.sys.Stdio.eprintln("$desc disappeared while waiting")
+            }
+            return EXIT_NO_MATCH
+        }
+
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        if deadline_ms is .Some(dl) && now_ms >= dl { return EXIT_TIMEOUT }
+
+        first_poll = false
+        std.sys.Clock.sleep(std.time.millis(WAIT_POLL_MS.to_i64()))
+    }
+    EXIT_OK
+}

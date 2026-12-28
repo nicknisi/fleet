@@ -1,0 +1,132 @@
+namespace fleet.tmux
+
+@derive(Eq, Show)
+pub struct TmuxError {
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub struct TmuxResult {
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+priv fn exit_to_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        .Unknown => -1i32,
+    }
+}
+
+priv fn current_env_entries() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        out.push("${pair.0}=${pair.1}")
+    }
+    out
+}
+
+pub fn tmux(args: [str]) -> TmuxResult needs { std.sys.Env, std.sys.Process } {
+    let arg_vec: Vec<str> = []
+    for a in args {
+        arg_vec.push(a.clone())
+    }
+    let env_entries = current_env_entries()
+    let cmd = std.sys.Command {
+        program: std.sys.Env.var("FLEET_TMUX_BIN") ?? "tmux",
+        args: move arg_vec,
+        cwd: "",
+        env: .Some(move env_entries),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+    }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        TmuxResult {
+            exit_code: exit_to_code(out.status),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    } catch {
+        e => TmuxResult { exit_code: -1i32, stdout: "", stderr: "$e" }
+    }
+}
+
+pub fn tmux_with_input(args: [str], input: str) -> TmuxResult needs { std.sys.Env, std.sys.Process } {
+    let arg_vec: Vec<str> = []
+    for a in args {
+        arg_vec.push(a.clone())
+    }
+    let env_entries = current_env_entries()
+    let cmd = std.sys.Command {
+        program: "tmux",
+        args: move arg_vec,
+        cwd: "",
+        env: .Some(move env_entries),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+    }
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let write_err: Option<str> = try {
+            child.write_all(std.bytes.of_str(input).view_of())?
+            .None
+        } catch {
+            e => .Some("$e")
+        }
+        if write_err is .Some(msg) {
+            child.abort()
+            return TmuxResult { exit_code: -1i32, stdout: "", stderr: msg }
+        }
+        let out = child.close()?
+        TmuxResult {
+            exit_code: exit_to_code(out.status),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    } catch {
+        e => TmuxResult { exit_code: -1i32, stdout: "", stderr: "$e" }
+    }
+}
+
+pub fn tmux_or_null(args: [str]) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let result = tmux(args)
+    if result.exit_code != 0i32 { return .None }
+    let out = result.stdout.trim()
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+pub fn get_tmux_option(name: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    tmux_or_null(["show", "-gqv", name.clone()])
+}
+
+pub fn tmux_or_throw(args: [str], label: str) -> str needs { std.sys.Env, std.sys.Process } fails { TmuxError } {
+    let result = tmux(args)
+    if result.exit_code != 0i32 {
+        let detail = result.stderr.trim()
+        if !detail.is_empty() {
+            fail TmuxError { message: "$label: $detail" }
+        }
+        fail TmuxError { message: label.clone() }
+    }
+    result.stdout
+}
+
+pub fn tmux_or_throw_with_input(args: [str], label: str, input: str) -> str
+    needs { std.sys.Env, std.sys.Process }
+    fails { TmuxError }
+{
+    let result = tmux_with_input(args, input)
+    if result.exit_code != 0i32 {
+        let detail = result.stderr.trim()
+        if !detail.is_empty() {
+            fail TmuxError { message: "$label: $detail" }
+        }
+        fail TmuxError { message: label.clone() }
+    }
+    result.stdout
+}

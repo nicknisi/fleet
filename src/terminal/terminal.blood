@@ -1,0 +1,126 @@
+namespace fleet.terminal
+
+@derive(Copy, Eq, Show)
+pub struct TerminalSize {
+    pub rows: u64,
+    pub cols: u64,
+}
+
+pub const ENTER_ALT_SCREEN: str = "\x1b[?1049h"
+pub const LEAVE_ALT_SCREEN: str = "\x1b[?1049l"
+pub const HIDE_CURSOR: str = "\x1b[?25l"
+pub const SHOW_CURSOR: str = "\x1b[?25h"
+pub const ENABLE_MOUSE: str = "\x1b[?1002h\x1b[?1003h\x1b[?1006h"
+pub const DISABLE_MOUSE: str = "\x1b[?1002l\x1b[?1003l\x1b[?1006l"
+// Turn off extra modes enabled by terminal.Host so wire input matches Fleet 1:1.
+priv const FLEET_MODE_SYNC: str = "\x1b[?1004l\x1b[?2004l\x1b[?2048l\x1b[?1002h"
+priv const FLEET_MODE_TEARDOWN: str = "\x1b[?1002l"
+
+/// Deduplicated pane title emitter (OSC 2).
+pub struct TitleTracker {
+    pub last_title: Option<str> = .None,
+}
+
+pub fn TitleTracker.new() -> TitleTracker {
+    TitleTracker { last_title: .None }
+}
+
+/// Returns the OSC 2 sequence to write if the title changed, or None if unchanged.
+pub fn TitleTracker.set(mut t: TitleTracker, title: str) -> Option<str> {
+    if t.last_title is .Some(prev) && prev == title {
+        return .None
+    }
+    t.last_title = .Some(title.clone())
+    .Some(osc_title(title))
+}
+
+/// Returns the OSC 2 clear sequence if a title was previously set, else None.
+pub fn TitleTracker.clear(mut t: TitleTracker) -> Option<str> {
+    if t.last_title.is_none() { return .None }
+    t.last_title = .None
+    .Some(osc_title(""))
+}
+
+/// Owned interactive TUI terminal session wrapping `terminal.Host`.
+/// Linear because it holds `terminal.Host`; always terminate via `TtySession.close`.
+pub struct TtySession {
+    pub host: terminal.Host,
+    pub title: TitleTracker,
+    pub active: bool,
+}
+
+pub fn TtySession.open() -> TtySession needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let opts = terminal.HostOptions {
+        mouse: true,
+        kitty: false,
+        probes: false,
+        inline: 0u16,
+    }
+    let host = terminal.Host.open_options(opts)
+    let active = host.status() == 0i32
+    if active {
+        let _ = host.write(std.bytes.of_str(FLEET_MODE_SYNC).view_of())
+    }
+    TtySession {
+        host: move host,
+        title: TitleTracker.new(),
+        active,
+    }
+}
+
+pub fn TtySession.size(s: TtySession) -> TerminalSize needs { terminal.HostSys, std.os.Libc } {
+    let ws = s.host.size()
+    let rows = if ws.ws_row > 0u16 { ws.ws_row.to_u64() } else { 24u64 }
+    let cols = if ws.ws_col > 0u16 { ws.ws_col.to_u64() } else { 80u64 }
+    TerminalSize { rows, cols }
+}
+
+pub fn TtySession.write_str(mut s: TtySession, text: str) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let _ = s.host.write(std.bytes.of_str(text).view_of())
+}
+
+pub fn TtySession.set_pane_title(mut s: TtySession, title: str) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if s.title.set(title) is .Some(seq) {
+        s.write_str(seq)
+    }
+}
+
+pub fn TtySession.clear_pane_title(mut s: TtySession) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if s.title.clear() is .Some(seq) {
+        s.write_str(seq)
+    }
+}
+
+/// Query terminal background via OSC 11 using the already-open raw Host.
+/// Returns (parsed background color, leftover non-reply bytes to replay).
+pub fn TtySession.query_osc11(mut s: TtySession, timeout_ms: u64) -> (Option<Rgb>, Vec<u8>)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    if !s.host.is_tty() {
+        return (.None, [])
+    }
+    s.write_str(OSC11_QUERY)
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let acc = std.bytes.Bytes.with_capacity(64u64)
+    let scratch = Vec.filled<u8>(256u64, 0u8)
+    while std.perf.now_ns() < deadline {
+        let n = s.host.read(deadline, mut scratch.items.slice_mut(0u64, 256u64))
+        if n <= 0i64 { break }
+        if s.host.last_read_was_report() { continue }
+        acc.push_bytes(scratch.view_of()[0u64..n.to_u64()])
+        if parse_osc11_reply(acc.view_of()) is .Some(rgb) {
+            return (.Some(rgb), strip_osc11_reply(acc.view_of()))
+        }
+    }
+    let raw = acc.view_of()
+    (parse_osc11_reply(raw), strip_osc11_reply(raw))
+}
+
+pub fn TtySession.close(move s: TtySession) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let sess = move s
+    if sess.active {
+        sess.clear_pane_title()
+        sess.write_str(FLEET_MODE_TEARDOWN)
+    }
+    let _ = sess.host.close()
+}

@@ -1,0 +1,11 @@
+namespace fleet.tui
+
+pub fn render_rename_mode(state: fleet.state.AgentState, buffer: str, cols: u64, c: fleet.terminal.ColorConfig) -> Vec<str> {
+    [
+        "${c.bold()}Rename ${state.session}${c.reset()}",
+        "",
+        "${c.gray()}Type a name, Enter to save, Esc to cancel. Empty clears the rename.${c.reset()}",
+        "",
+        fleet.terminal.truncate_ansi("${c.cyan()}> ${c.reset()}${buffer}█", cols),
+    ]
+}

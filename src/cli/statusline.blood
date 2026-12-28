@@ -1,0 +1,241 @@
+namespace fleet.cli
+
+priv const FLEET_RANGE_GUARD: str = "#{||:#{m/r:^.[0-9]+$,#{mouse_status_range}},#{m:__*,#{mouse_status_range}}}"
+pub const STATUSLINE_ROW_OPTION: str = "@fleet_statusline_row"
+pub const CHIP_SEPARATOR_OPTION: str = "@fleet_chip_separator"
+priv const FROM_PANE_ARG: str = "--from \\\"#{pane_id}\\\" --client \\\"#{client_name}\\\""
+priv const FOCUS_HOOK_INDEX: str = "pane-focus-in[99]"
+pub const FOCUS_HOOK_ACTION: str = "run-shell -b \"fleet ack \\\"#{pane_id}\\\"\""
+pub const WINDOW_STATUS_FORMAT: str = "#{?#{@fleet_state},#[fg=#{@fleet_state}],}#I:#W#F"
+pub const WINDOW_STATUS_CURRENT_FORMAT: str = "#{?#{@fleet_state},#[fg=#{@fleet_state}],}#[bold]#I:#W#F#[nobold]"
+pub const STATUS_ROW1_FORMAT: str = "#[align=left]#(fleet status --statusline)"
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 0x41u8 && b <= 0x5au8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn parse_owns_row(value: Option<str>) -> bool {
+    let .Some(raw) = value else { return true }
+    let v = to_ascii_lower(raw.trim())
+    !(v == "none" || v == "off" || v == "0" || v == "false")
+}
+
+pub fn owns_row() -> bool needs { std.sys.Env, std.sys.Process } {
+    parse_owns_row(fleet.tmux.get_tmux_option(STATUSLINE_ROW_OPTION))
+}
+
+pub fn parse_chip_separator(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .Some(DEFAULT_CHIP_SEPARATOR) }
+    let v = raw.trim()
+    let lower = to_ascii_lower(v)
+    if v.is_empty() || lower == "none" || lower == "off" { return .None }
+    .Some(v)
+}
+
+pub fn chip_separator() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let res = fleet.tmux.tmux(["show", "-gv", CHIP_SEPARATOR_OPTION])
+    let val: Option<str> = if res.exit_code == 0i32 { .Some(res.stdout) } else { .None }
+    parse_chip_separator(val)
+}
+
+pub fn build_inject_commands(own_row: bool) -> Vec<Vec<str>> {
+    let cmds: Vec<Vec<str>> = []
+    if own_row {
+        cmds.push(["set", "-g", "status", "2"])
+        cmds.push(["set", "-g", "status-format[1]", STATUS_ROW1_FORMAT])
+    }
+    cmds.push([
+        "bind",
+        "-T",
+        "root",
+        "MouseDown1Status",
+        "if-shell",
+        "-F",
+        FLEET_RANGE_GUARD,
+        "run-shell \"fleet switch \\\"#{mouse_status_range}\\\" $FROM_PANE_ARG\"",
+        "select-window -t=",
+    ])
+    cmds.push([
+        "bind",
+        "-T",
+        "root",
+        "MouseDown3Status",
+        "if-shell",
+        "-F",
+        FLEET_RANGE_GUARD,
+        "run-shell \"fleet ack \\\"#{mouse_status_range}\\\" $FROM_PANE_ARG\"",
+    ])
+    cmds.push(["set", "-g", "focus-events", "on"])
+    cmds.push(["set-hook", "-g", FOCUS_HOOK_INDEX, FOCUS_HOOK_ACTION])
+    cmds
+}
+
+pub fn build_remove_commands(own_row: bool) -> Vec<Vec<str>> {
+    let cmds: Vec<Vec<str>> = []
+    if own_row {
+        cmds.push(["set", "-g", "-u", "status-format[1]"])
+        cmds.push(["set", "-g", "status", "on"])
+    }
+    cmds.push(["unbind", "-T", "root", "MouseDown1Status"])
+    cmds.push(["unbind", "-T", "root", "MouseDown3Status"])
+    cmds.push(["set-hook", "-gu", FOCUS_HOOK_INDEX])
+    cmds.push(["set", "-g", "-u", "window-status-format"])
+    cmds.push(["set", "-g", "-u", "window-status-current-format"])
+    cmds.push(["set", "-g", "-u", "@fleet_rollup"])
+    cmds
+}
+
+priv fn run_tmux_commands(commands: [Vec<str>]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    for args in commands {
+        let cmd = std.sys.Command {
+            program: "tmux",
+            args: args.clone(),
+            cwd: "",
+            stdout: .Inherit,
+            stderr: .Inherit,
+            timeout_ns: 0u64,
+        }
+        let code: u8 = try {
+            let out = std.sys.Process.run_status(cmd)?
+            match out.status {
+                .Code { code } => code,
+                _ => 1u8,
+            }
+        } catch {
+            _ => 1u8
+        }
+        if code != 0u8 {
+            let joined = std.text.join(args.clone(), " ")
+            std.sys.Stdio.eprintln("Command failed: tmux $joined")
+            return code
+        }
+    }
+    0u8
+}
+
+pub fn rollup_enabled() -> bool needs { std.sys.Env, std.sys.Process } {
+    fleet.tmux.get_tmux_option("@fleet_rollup") == .Some("1")
+}
+
+priv const COLOR_RECONCILE_MS: i64 = 5_000i64
+
+pub struct WindowColorEmitter {
+    priv last_server: Option<str> = .None,
+    priv last_sig: str = "",
+    priv last_at_ms: i64 = 0i64,
+    priv has_last: bool = false,
+}
+
+pub fn WindowColorEmitter.new() -> WindowColorEmitter {
+    WindowColorEmitter {}
+}
+
+pub fn WindowColorEmitter.emit_at(
+    mut em: WindowColorEmitter,
+    states: [fleet.state.AgentState],
+    now_ms: i64,
+) needs { std.sys.Env, std.sys.Process } {
+    let groups = window_color_args(states)
+    for b in window_busy_args(states) {
+        groups.push(b.clone())
+    }
+    if groups.is_empty() {
+        em.has_last = false
+        return
+    }
+    let flat: Vec<str> = []
+    for i in 0u64..groups.len() {
+        if i > 0u64 { flat.push(";") }
+        for arg in groups[i] {
+            flat.push(arg.clone())
+        }
+    }
+    let sig = std.text.join(flat.clone(), "\u{1f}")
+    let server = std.sys.Env.var("TMUX")
+    if em.has_last
+        && em.last_server == server
+        && em.last_sig == sig
+        && now_ms >= em.last_at_ms
+        && (now_ms - em.last_at_ms) < COLOR_RECONCILE_MS
+    {
+        return
+    }
+    let res = fleet.tmux.tmux(flat.view_of())
+    if res.exit_code == 0i32 {
+        em.last_server = server
+        em.last_sig = sig
+        em.last_at_ms = now_ms
+        em.has_last = true
+    } else {
+        em.has_last = false
+    }
+}
+
+pub fn emit_window_colors_once(states: [fleet.state.AgentState]) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let em = WindowColorEmitter.new()
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    em.emit_at(states, now_ms)
+}
+
+pub fn clear_all_window_states() needs { std.sys.Env, std.sys.Process } {
+    let p = fleet.tmux.tmux(["list-windows", "-a", "-F", "#{window_id}"])
+    if p.exit_code != 0i32 { return }
+    let flat: Vec<str> = []
+    for id in p.stdout.split("\n") {
+        if id.is_empty() { continue }
+        if !flat.is_empty() { flat.push(";") }
+        flat.push("set")
+        flat.push("-w")
+        flat.push("-u")
+        flat.push("-t")
+        flat.push(id.clone())
+        flat.push("@fleet_state")
+        flat.push(";")
+        flat.push("set")
+        flat.push("-w")
+        flat.push("-u")
+        flat.push("-t")
+        flat.push(id.clone())
+        flat.push("@fleet_busy")
+    }
+    if !flat.is_empty() {
+        let _ = fleet.tmux.tmux(flat.view_of())
+    }
+}
+
+pub fn injected_from(hook: Option<str>, own_row: bool, status: Option<str>, fmt: Option<str>) -> bool {
+    let row_ok = !own_row || (status == .Some("2") && fmt == .Some(STATUS_ROW1_FORMAT))
+    row_ok && hook == .Some(FOCUS_HOOK_ACTION)
+}
+
+pub fn is_status_line_injected(own_row: bool) -> bool needs { std.sys.Env, std.sys.Process } {
+    let status: Option<str> = if own_row { fleet.tmux.get_tmux_option("status") } else { .None }
+    let fmt: Option<str> = if own_row { fleet.tmux.get_tmux_option("status-format[1]") } else { .None }
+    injected_from(fleet.tmux.get_tmux_option(FOCUS_HOOK_INDEX), own_row, status, fmt)
+}
+
+pub fn run_status_line_inject(force: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let own = owns_row()
+    if !force && is_status_line_injected(own) { return 0u8 }
+    let cmds = build_inject_commands(own)
+    run_tmux_commands(cmds.view_of())
+}
+
+pub fn run_status_line_remove() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cmds = build_remove_commands(owns_row())
+    let code = run_tmux_commands(cmds.view_of())
+    clear_all_window_states()
+    if code == 0u8 {
+        let _ = try { std.sys.Stdio.write_out(b"Fleet status line removed. tmux status bar reset to single row.\n")? } catch { _ => () }
+    }
+    code
+}

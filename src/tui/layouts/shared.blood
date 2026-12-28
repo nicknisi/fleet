@@ -1,0 +1,118 @@
+namespace fleet.tui
+
+pub const CARD_LAYOUT_MAX_COLS: u64 = 48u64
+
+@derive(Copy, Eq, Show)
+pub enum LayoutKind {
+    Table,
+    Cards,
+}
+
+pub fn pick_layout(cols: u64) -> LayoutKind {
+    if cols < CARD_LAYOUT_MAX_COLS { .Cards } else { .Table }
+}
+
+pub fn chip(key: str, c: fleet.terminal.ColorConfig) -> str {
+    "${c.dim()}[${c.reset()}${c.bold()}$key${c.reset()}${c.dim()}]${c.reset()}"
+}
+
+pub struct LayoutLines {
+    pub lines: Vec<str>,
+    pub states: Vec<Option<fleet.state.AgentState>>,
+}
+
+pub fn agent_row_label(state: fleet.state.AgentState, grouped: bool) -> str {
+    let label = fleet.state.agent_session_name(state) ?? fleet.state.window_label(state)
+    if grouped { return label }
+    let session = fleet.state.session_display(state)
+    if label == state.session { session } else { "$session · $label" }
+}
+
+pub fn get_state_color(status: fleet.state.AgentStatus, c: fleet.terminal.ColorConfig) -> str {
+    match status {
+        .Permit => c.permit(),
+        .Question => c.question(),
+        .Done => c.done(),
+        .Busy => c.busy(),
+        .Idle => c.idle(),
+        .Shell => c.shell(),
+        .Down => c.down(),
+    }
+}
+
+pub fn agent_name_style(state: fleet.state.AgentState, c: fleet.terminal.ColorConfig) -> str {
+    "${c.bold()}${get_state_color(state.status, c)}"
+}
+
+pub fn working_frame(frame: u64) -> str {
+    let frames: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    frames[frame % 10u64].clone()
+}
+
+pub fn state_icon(status: fleet.state.AgentStatus, frame: u64, c: fleet.terminal.ColorConfig) -> str {
+    let icon = if status == .Busy {
+        working_frame(frame)
+    } else {
+        fleet.state.status_display(status).icon
+    }
+    "${get_state_color(status, c)}$icon${c.reset()}"
+}
+
+pub fn get_age_color_at(ts: i64, now_secs: i64, c: fleet.terminal.ColorConfig) -> str {
+    let secs = if now_secs > ts { now_secs - ts } else { 0i64 }
+    if secs < 30i64 { return c.green() }
+    if secs < 300i64 { return c.gray() }
+    c.down()
+}
+
+pub fn format_age_secs(ts: i64, now_secs: i64) -> str {
+    fleet.state.format_age_delta(now_secs - ts)
+}
+
+pub fn calculate_scroll(selected: u64, view_height: u64, total: u64) -> u64 {
+    if total <= view_height { return 0u64 }
+    let half = view_height / 2u64
+    if selected <= half { return 0u64 }
+    if selected + half >= total {
+        return if total > view_height { total - view_height } else { 0u64 }
+    }
+    selected - half
+}
+
+pub fn window_lines(all: LayoutLines, selected_line: u64, max_rows: u64, c: fleet.terminal.ColorConfig) -> LayoutLines {
+    let total = all.lines.len()
+    if total <= max_rows { return all.clone() }
+
+    let show_top = false
+    let show_bot = false
+    let inner = max_rows
+    let offset: u64 = 0u64
+    for _ in 0u64..4u64 {
+        let overhead: u64 = (if show_top { 1u64 } else { 0u64 }) + (if show_bot { 1u64 } else { 0u64 })
+        inner = if max_rows > overhead { max_rows - overhead } else { 0u64 }
+        offset = calculate_scroll(selected_line, inner, total)
+        let next_top = offset > 0u64
+        let next_bot = offset + inner < total
+        if next_top == show_top && next_bot == show_bot { break }
+        show_top = next_top
+        show_bot = next_bot
+    }
+
+    let lines: Vec<str> = []
+    let states: Vec<Option<fleet.state.AgentState>> = []
+    if show_top {
+        lines.push("${c.gray()}  ↑ $offset more${c.reset()}")
+        states.push(.None)
+    }
+    let end = std.num.min(total, offset + inner)
+    for i in offset..end {
+        lines.push(all.lines[i].clone())
+        states.push(all.states[i].clone())
+    }
+    if show_bot {
+        let rem = total - end
+        lines.push("${c.gray()}  ↓ $rem more${c.reset()}")
+        states.push(.None)
+    }
+    LayoutLines { lines: move lines, states: move states }
+}

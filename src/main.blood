@@ -1,0 +1,936 @@
+namespace fleet
+
+priv const FAST_REFRESH_NS: u64 = 500_000_000u64
+priv const SLOW_REFRESH_NS: u64 = 5_000_000_000u64
+priv const PASSTHROUGH_REFRESH_NS: u64 = 90_000_000u64
+priv const PREVIEW_REFRESH_NS: u64 = 400_000_000u64
+priv const ANIMATION_NS: u64 = 100_000_000u64
+priv const WATCH_POLL_NS: u64 = 100_000_000u64
+priv const DIVIDER_GRAB: i64 = 3i64
+
+priv fn has_arg(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn drop_last_char_str(s: str) -> str {
+    if s.is_empty() { return "" }
+    let prev = std.text.char_start_before(s, s.len())
+    s[0u64..prev].clone()
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> i64 {
+    if a >= b { (a - b).to_i64() } else { (b - a).to_i64() }
+}
+
+priv fn is_typing_mode(app: fleet.tui.TuiApp) -> bool {
+    app.mode == .Send || app.mode == .Rename || app.filtering
+}
+
+priv fn watching_question(app: fleet.tui.TuiApp) -> bool {
+    if app.mode != .Send || !app.send_buffer.is_empty() { return false }
+    match app.action_target {
+        .Some(t) => t.agent_type == "codex",
+        .None => false,
+    }
+}
+
+priv fn dir_signature(dirs: [str]) -> i64 needs { std.sys.Fs } {
+    let sig: i64 = 0i64
+    for d in dirs {
+        if (try { Option.Some(std.sys.Fs.stat(d)?) } catch { _ => .None }) is .Some(st) {
+            sig = sig ^ st.modified.ns
+        }
+    }
+    sig
+}
+
+priv fn any_dir_exists(dirs: [str]) -> bool needs { std.sys.Fs } {
+    for d in dirs {
+        if fleet.cli.exists_follow(d) { return true }
+    }
+    false
+}
+
+priv struct TuiRuntime {
+    app: fleet.tui.TuiApp,
+    eng: fleet.state.RefreshEngine,
+    colors: fleet.terminal.ColorConfig,
+    dirs: Vec<fleet.agents.AgentDir>,
+    status_dirs: Vec<str>,
+    sidebar_pane: Option<str>,
+    sidebar_client_pid: Option<str>,
+    last_jump_pane: Option<str>,
+    inside_tmux: bool,
+    fleet_pane_id: Option<str>,
+    rollup_on: bool,
+    chip_sep: Option<str>,
+    seg_cache: fleet.state.SegmentCacheState,
+    snap_cache: fleet.state.SnapshotCacheState,
+    win_colors: fleet.cli.WindowColorEmitter,
+    notify_prev: Map<str, fleet.state.AgentStatus>,
+    needs_render: bool,
+    preview_attempt_pane: Option<str>,
+    preview_attempt_ns: u64,
+}
+
+priv fn maybe_notify(mut rt: TuiRuntime, states: [fleet.state.AgentState])
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let dec = fleet.notify.decide_notifications(states, rt.notify_prev)
+    rt.notify_prev = move dec.previous
+    if dec.candidates.is_empty() { return }
+    let focus = fleet.tmux.read_client_focus()
+    let kept = fleet.notify.apply_suppression(dec.candidates.view_of(), focus.focused_panes, rt.fleet_pane_id)
+    for n in kept {
+        let lbl = fleet.state.status_display(n.status).label
+        fleet.notify.deliver_desktop("$lbl: ${n.label}", n.agent_type, n.pane_id)
+    }
+}
+
+priv fn apply_states(mut rt: TuiRuntime, move states: Vec<fleet.state.AgentState>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let tmux_ok = rt.eng.last_tmux_ok
+    let snap_copy = states.clone()
+    rt.app.update_states(move states)
+    rt.app.tmux_down = !tmux_ok
+    rt.app.hooks_missing = !any_dir_exists(rt.status_dirs.view_of())
+    rt.needs_render = true
+
+    if rt.inside_tmux && tmux_ok {
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        rt.snap_cache.write_at(snap_copy.view_of(), now_ms)
+        let seg = fleet.cli.format_status_line(snap_copy.view_of(), rt.chip_sep)
+        rt.seg_cache.write_at(seg, now_ms)
+        if rt.rollup_on {
+            rt.win_colors.emit_at(snap_copy.view_of(), now_ms)
+        }
+    }
+}
+
+priv fn jump_to_agent(mut rt: TuiRuntime, selected: fleet.state.AgentState)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    if rt.sidebar_pane.is_some() {
+        let raw = fleet.tmux.tmux_or_null(["list-clients", "-F", fleet.cli.SIDEBAR_CLIENT_FORMAT]) ?? ""
+        let clients = fleet.cli.sidebar_clients(raw)
+        let found_name: Option<str> = .None
+        if rt.sidebar_client_pid is .Some(spid) {
+            for c in clients {
+                if c.pid == spid {
+                    found_name = .Some(c.name.clone())
+                    break
+                }
+            }
+        }
+        let .Some(cname) = found_name else { return }
+        let _ = try { fleet.tmux.switch_client(selected.pane_id, .Some(cname))? } catch { _ => () }
+        let _ = fleet.tmux.tmux(["select-window", "-t", selected.pane_id.clone(), ";", "select-pane", "-t", selected.pane_id.clone()])
+        rt.app.accept_filter()
+        rt.last_jump_pane = .Some(selected.pane_id.clone())
+    } else {
+        let _ = try { fleet.tmux.switch_client(selected.pane_id, .None)? } catch { _ => () }
+        rt.app.should_quit = true
+    }
+    rt.eng.verify_pane_state(selected, rt.dirs.view_of())
+    fleet.state.acknowledge_pane(selected.pane_id, rt.status_dirs.view_of())
+}
+
+priv fn handle_filter_key(mut rt: TuiRuntime, key: fleet.terminal.KeyEvent)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    match key {
+        .Escape => rt.app.clear_filter(),
+        .Backspace => {
+            if !rt.app.filter.is_empty() {
+                let next = drop_last_char_str(rt.app.filter)
+                rt.app.set_filter(next)
+            } else {
+                rt.app.clear_filter()
+            }
+        }
+        .Char { ch } => {
+            let next = rt.app.filter.clone()
+            next.push(ch)
+            rt.app.set_filter(next)
+        }
+        .Arrow { dir } => {
+            if dir == .Up { rt.app.move_up() }
+            if dir == .Down { rt.app.move_down() }
+        }
+        .Enter => {
+            if rt.app.selected_state() is .Some(sel) {
+                jump_to_agent(mut rt, sel)
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn handle_rename_key(mut rt: TuiRuntime, key: fleet.terminal.KeyEvent)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    match key {
+        .Escape => rt.app.exit_rename(),
+        .Backspace => rt.app.rename_buffer = drop_last_char_str(rt.app.rename_buffer),
+        .Char { ch } => rt.app.rename_buffer.push(ch),
+        .Enter => {
+            if rt.app.action_state() is .Some(sel) {
+                fleet.state.save_rename(sel.session, rt.app.rename_buffer)
+                rt.eng.reload_renames()
+                let refreshed = rt.eng.refresh_states(rt.dirs.view_of())
+                rt.app.update_states(move refreshed)
+            }
+            rt.app.exit_rename()
+        }
+        _ => (),
+    }
+}
+
+priv fn handle_key_event(mut rt: TuiRuntime, key: fleet.terminal.KeyEvent)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+{
+    if key == (fleet.terminal.KeyEvent.Ctrl { ch: "c" }) {
+        rt.app.should_quit = true
+        return
+    }
+
+    if rt.app.mode == .Help || rt.app.mode == .Decision {
+        rt.app.mode = .Dashboard
+        rt.needs_render = true
+        return
+    }
+
+    if rt.app.mode == .ConfirmKill {
+        fleet.tui.handle_kill_confirm_input(mut rt.app, key, mut rt.eng, rt.dirs.view_of())
+        rt.needs_render = true
+        return
+    }
+
+    if rt.app.mode == .Send {
+        fleet.tui.handle_send_input(mut rt.app, key, mut rt.eng, rt.dirs.view_of())
+        rt.needs_render = true
+        return
+    }
+
+    if rt.app.mode == .Rename {
+        handle_rename_key(mut rt, key)
+        rt.needs_render = true
+        return
+    }
+
+    if rt.app.filtering {
+        handle_filter_key(mut rt, key)
+        rt.needs_render = true
+        return
+    }
+
+    match key {
+        .Escape => {
+            if !rt.app.filter.is_empty() { rt.app.clear_filter() } else { rt.app.should_quit = true }
+        }
+        .Char { ch } => {
+            match ch {
+                "q" => rt.app.should_quit = true,
+                "j" => rt.app.move_down(),
+                "k" => rt.app.move_up(),
+                "p" => {
+                    rt.app.mode = if rt.app.mode == .Preview { .Dashboard } else { .Preview }
+                }
+                "i" => {
+                    if rt.app.mode == .Preview && rt.app.selected_state().is_some() {
+                        rt.app.enter_passthrough()
+                    }
+                }
+                "y" => {
+                    if rt.app.mode == .Preview {
+                        if rt.app.selected_state() is .Some(sel) && sel.status == .Permit {
+                            let ok_err: Option<str> = try {
+                                let verified = rt.eng.refresh_action_state(sel, rt.dirs.view_of())?
+                                if verified.status != .Permit {
+                                    .Some("Permission state changed")
+                                } else {
+                                    try {
+                                        let keys = fleet.state.resolve_permit_keys(sel.pane_id, sel.agent_type, .Approve)?
+                                        try {
+                                            fleet.tmux.send_key_names(sel.pane_id, keys.view_of())?
+                                            .None
+                                        } catch {
+                                            fleet.tmux.TmuxError { message } => .Some(message)
+                                        }
+                                    } catch {
+                                        fleet.state.PermitError { message } => .Some(message)
+                                    }
+                                }
+                            } catch {
+                                fleet.state.ActionVerifyError { message } => .Some(message)
+                            }
+                            if ok_err is .Some(m) { rt.app.action_error = .Some(m) }
+                        }
+                    }
+                }
+                "n" => {
+                    let handled_deny = false
+                    if rt.app.mode == .Preview {
+                        if rt.app.selected_state() is .Some(sel) && sel.status == .Permit {
+                            handled_deny = true
+                            let ok_err: Option<str> = try {
+                                let verified = rt.eng.refresh_action_state(sel, rt.dirs.view_of())?
+                                if verified.status != .Permit {
+                                    .Some("Permission state changed")
+                                } else {
+                                    try {
+                                        let keys = fleet.state.resolve_permit_keys(sel.pane_id, sel.agent_type, .Deny)?
+                                        try {
+                                            fleet.tmux.send_key_names(sel.pane_id, keys.view_of())?
+                                            .None
+                                        } catch {
+                                            fleet.tmux.TmuxError { message } => .Some(message)
+                                        }
+                                    } catch {
+                                        fleet.state.PermitError { message } => .Some(message)
+                                    }
+                                }
+                            } catch {
+                                fleet.state.ActionVerifyError { message } => .Some(message)
+                            }
+                            if ok_err is .Some(m) { rt.app.action_error = .Some(m) }
+                        }
+                    }
+                    if !handled_deny {
+                        let states = rt.eng.full_refresh_states(rt.dirs.view_of(), true)
+                        let waiting: Vec<fleet.state.AgentState> = []
+                        for s in states {
+                            if fleet.state.needs_attention(s.status) { waiting.push(s.clone()) }
+                        }
+                        waiting.sort_by { a, b => fleet.state.compare_status(a.status, b.status) }
+                        if waiting.is_empty() {
+                            fleet.tmux.display_message("No waiting agents", 3000u64)
+                        } else {
+                            let cur_pane: Option<str> = if rt.sidebar_pane.is_some() {
+                                match rt.last_jump_pane {
+                                    .Some(p) => .Some(p.clone()),
+                                    .None => match rt.app.selected_state() {
+                                        .Some(s) => .Some(s.pane_id),
+                                        .None => .None,
+                                    },
+                                }
+                            } else {
+                                fleet.tmux.current_pane_id()
+                            }
+                            let idx: u64 = 0u64
+                            if cur_pane is .Some(cp) {
+                                for i in 0u64..waiting.len() {
+                                    if waiting[i].pane_id == cp {
+                                        idx = (i + 1u64) % waiting.len()
+                                        break
+                                    }
+                                }
+                            }
+                            jump_to_agent(mut rt, waiting[idx].clone())
+                        }
+                        if rt.sidebar_pane.is_none() { rt.app.should_quit = true }
+                        return
+                    }
+                }
+                "s" => {
+                    if rt.app.selected_state() is .Some(sel) {
+                        if !fleet.tui.try_enter_answer(mut rt.app) {
+                            let check = fleet.tui.can_send_to(sel)
+                            if check.ok || (sel.agent_type == "codex" && sel.status != .Down) {
+                                rt.app.enter_send()
+                            } else {
+                                rt.app.action_error = .Some(check.reason)
+                            }
+                        }
+                    }
+                }
+                "x" => {
+                    if rt.app.selected_state().is_some() { rt.app.enter_kill_confirm() }
+                }
+                "R" => {
+                    if rt.app.selected_state() is .Some(sel) {
+                        rt.app.enter_rename(sel.custom_name ?? "")
+                    }
+                }
+                "?" => rt.app.mode = .Help,
+                "g" => rt.app.toggle_repo_group_mode(),
+                "d" => {
+                    if rt.app.selected_state().is_some() { rt.app.mode = .Decision }
+                }
+                "/" => rt.app.set_filter(""),
+                _ => (),
+            }
+        }
+        .Enter => {
+            if rt.app.selected_state() is .Some(sel) {
+                jump_to_agent(mut rt, sel)
+                return
+            }
+        }
+        .Arrow { dir } => {
+            if dir == .Up { rt.app.move_up() }
+            if dir == .Down { rt.app.move_down() }
+        }
+        _ => (),
+    }
+    rt.needs_render = true
+}
+
+priv fn list_hit(
+    rt: TuiRuntime,
+    mx: u64,
+    my: u64,
+    sz: fleet.terminal.TerminalSize,
+    now_secs: i64,
+) -> Option<fleet.state.AgentState> {
+    let in_list = rt.app.mode == .Dashboard || mx <= rt.app.list_width(sz.cols)
+    if !in_list { return .None }
+    let header_h = fleet.tui.render_header(rt.app, sz.cols, rt.colors).len()
+    let footer_h = fleet.tui.render_footer(rt.app, sz.cols, rt.colors).len() + (if rt.app.action_error.is_some() { 1u64 } else { 0u64 })
+    let overhead = header_h + footer_h + 1u64
+    let content_rows = if sz.rows > overhead { sz.rows - overhead } else { 0u64 }
+    if my < header_h + 2u64 { return .None }
+    let line_idx = my - header_h - 2u64
+    let list_cols = if rt.app.mode == .Dashboard { sz.cols } else { rt.app.list_width(sz.cols) }
+    fleet.tui.state_at_line(rt.app, line_idx, content_rows, list_cols, now_secs, rt.colors)
+}
+
+priv fn dispatch_one_report(
+    mut rt: TuiRuntime,
+    buf: [u8],
+    sz: fleet.terminal.TerminalSize,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if fleet.terminal.is_mouse_sequence(buf) {
+        let .Some(mouse) = fleet.terminal.parse_mouse_event(buf) else { return }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let now_secs = now_ms / 1000i64
+
+        if rt.app.mode == .Preview || rt.app.is_live() {
+            let divider_col = rt.app.list_width(sz.cols) + 1u64
+            if mouse.button == .Left && mouse.kind == .Press && abs_diff_u64(mouse.x, divider_col) <= DIVIDER_GRAB {
+                rt.app.start_drag()
+                rt.needs_render = true
+                return
+            }
+            if mouse.kind == .Move && rt.app.dragging {
+                rt.app.update_drag(mouse.x, sz.cols)
+                rt.needs_render = true
+                return
+            }
+            if mouse.kind == .Release && rt.app.dragging {
+                rt.app.end_drag()
+                rt.needs_render = true
+                return
+            }
+        }
+
+        if mouse.kind == .Move && !rt.app.dragging {
+            let hit_id: Option<str> = match list_hit(rt, mouse.x, mouse.y, sz, now_secs) {
+                .Some(st) => .Some(st.pane_id),
+                .None => .None,
+            }
+            let split_view = rt.app.mode == .Preview || rt.app.is_live()
+            let over_div = split_view && abs_diff_u64(mouse.x, rt.app.list_width(sz.cols) + 1u64) <= DIVIDER_GRAB
+            if hit_id != rt.app.hover_pane_id || over_div != rt.app.hover_divider {
+                rt.app.hover_pane_id = hit_id
+                rt.app.hover_divider = over_div
+                rt.needs_render = true
+            }
+            return
+        }
+
+        if mouse.button == .Left && mouse.kind == .Press && (rt.app.mode == .Dashboard || rt.app.mode == .Preview) {
+            if list_hit(rt, mouse.x, mouse.y, sz, now_secs) is .Some(sel) {
+                if rt.app.register_click(sel.pane_id, now_ms) {
+                    jump_to_agent(mut rt, sel)
+                    return
+                }
+                let vis = rt.app.visible_states()
+                for i in 0u64..vis.len() {
+                    if vis[i].pane_id == sel.pane_id {
+                        rt.app.selected_index = i
+                        break
+                    }
+                }
+                if sel.status == .Done {
+                    fleet.state.acknowledge_pane(sel.pane_id, rt.status_dirs.view_of())
+                }
+                rt.needs_render = true
+            }
+        }
+        return
+    }
+
+    if rt.app.mode == .Passthrough {
+        fleet.tui.handle_passthrough_input(mut rt.app, buf)
+        rt.needs_render = true
+        return
+    }
+
+    if rt.app.mode == .Answer {
+        fleet.tui.handle_answer_input(mut rt.app, buf)
+        rt.needs_render = true
+        return
+    }
+
+    for key in fleet.terminal.parse_key_events(buf) {
+        if rt.app.should_quit { break }
+        let was_live = rt.app.is_live()
+        handle_key_event(mut rt, key)
+        if rt.app.action_error.is_some() && rt.app.action_target.is_none() { break }
+        if !was_live && rt.app.is_live() { break }
+    }
+}
+
+priv fn handle_input_bytes(
+    mut rt: TuiRuntime,
+    data: [u8],
+    sz: fleet.terminal.TerminalSize,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if fleet.tui.input_batch_guard(mut rt.app, data) {
+        rt.needs_render = true
+        return
+    }
+    for report in fleet.terminal.split_mouse_events(data) {
+        if rt.app.should_quit || (rt.app.action_error.is_some() && rt.app.action_target.is_none()) {
+            break
+        }
+        dispatch_one_report(mut rt, report.view_of(), sz)
+    }
+}
+
+priv fn sidebar_refs_from_states(states: [fleet.state.AgentState]) -> Vec<fleet.cli.SidebarPaneRef> {
+    let out: Vec<fleet.cli.SidebarPaneRef> = []
+    for s in states {
+        out.push(fleet.cli.SidebarPaneRef { pane_id: s.pane_id.clone(), window_id: s.window_id.clone() })
+    }
+    out
+}
+
+priv fn launch_tui(args: [str]) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Stdio,
+        std.sys.Random,
+        terminal.HostSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    }
+{
+    let registry = fleet.agents.AgentRegistry.load()
+    let status_dirs = registry.status_dirs()
+    let dirs = registry.dirs
+    let app = fleet.tui.TuiApp.new()
+
+    let sidebar_pane: Option<str> = if has_arg(args, "--sidebar") {
+        std.sys.Env.var("TMUX_PANE")
+    } else {
+        .None
+    }
+    let sidebar_client_pid: Option<str> = if sidebar_pane.is_some() {
+        std.sys.Env.var("FLEET_SIDEBAR_CLIENT")
+    } else {
+        .None
+    }
+    if sidebar_pane is .Some(sp) {
+        let mark = fleet.cli.build_mark_args(sp)
+        let _ = fleet.tmux.tmux(mark.view_of())
+    }
+
+    // Prepare theme BEFORE entering raw mode so any invalid theme.toml warnings go to normal stderr.
+    let tmux_theme_opt = fleet.tmux.get_tmux_option("@fleet-theme")
+    let theme_startup = fleet.terminal.prepare_theme(tmux_theme_opt)
+
+    let tty = fleet.terminal.TtySession.open()
+    let init_size = tty.size()
+    if has_arg(args, "--no-preview") {
+        app.mode = .Dashboard
+    } else if has_arg(args, "--preview") || init_size.cols >= 120u64 {
+        app.mode = .Preview
+    }
+
+    let colors = fleet.terminal.ColorConfig.from_env()
+    let leftover: Vec<u8> = []
+    if fleet.terminal.explicit_theme_mode(theme_startup.env_theme, theme_startup.tmux_option) is .Some(em) {
+        colors.set_theme_mode(em)
+    } else if !fleet.terminal.should_query_osc(
+        std.sys.Env.var("TMUX"),
+        theme_startup.env_theme,
+        theme_startup.tmux_option,
+        theme_startup.custom_palette,
+    ) {
+        let sel = fleet.terminal.resolve_theme_selection(fleet.terminal.ThemeSignals {
+            env_theme: theme_startup.env_theme,
+            tmux_option: theme_startup.tmux_option,
+            osc_background: .None,
+            color_fg_bg: std.sys.Env.var("COLORFGBG"),
+            mac_appearance: fleet.terminal.read_mac_appearance(),
+            custom_palette: theme_startup.custom_palette,
+        })
+        fleet.terminal.apply_theme_selection(mut colors, sel)
+    } else {
+        let (bg, left) = tty.query_osc11(fleet.terminal.OSC11_TIMEOUT_MS)
+        leftover = move left
+        let sel = fleet.terminal.resolve_theme_selection(fleet.terminal.ThemeSignals {
+            env_theme: theme_startup.env_theme,
+            tmux_option: theme_startup.tmux_option,
+            osc_background: bg,
+            color_fg_bg: std.sys.Env.var("COLORFGBG"),
+            mac_appearance: fleet.terminal.read_mac_appearance(),
+            custom_palette: theme_startup.custom_palette,
+        })
+        fleet.terminal.apply_theme_selection(mut colors, sel)
+    }
+
+    let tmux_env = std.sys.Env.var("TMUX")
+    let inside_tmux = match tmux_env {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    let rollup_on = inside_tmux && fleet.cli.rollup_enabled()
+    let chip_sep: Option<str> = if inside_tmux { fleet.cli.chip_separator() } else { .None }
+
+    let eng = fleet.state.RefreshEngine.new()
+    eng.reload_renames()
+
+    let rt = TuiRuntime {
+        app: move app,
+        eng: move eng,
+        colors,
+        dirs: move dirs,
+        status_dirs: move status_dirs,
+        sidebar_pane,
+        sidebar_client_pid,
+        last_jump_pane: .None,
+        inside_tmux,
+        fleet_pane_id: std.sys.Env.var("TMUX_PANE"),
+        rollup_on,
+        chip_sep,
+        seg_cache: fleet.state.SegmentCacheState.new(),
+        snap_cache: fleet.state.SnapshotCacheState.new(),
+        win_colors: fleet.cli.WindowColorEmitter.new(),
+        notify_prev: Map.new(),
+        needs_render: true,
+        preview_attempt_pane: .None,
+        preview_attempt_ns: 0u64,
+    }
+
+    // Initial full refresh
+    let initial_states = rt.eng.full_refresh_states(rt.dirs.view_of(), true)
+    apply_states(mut rt, move initial_states)
+
+    // Optional control-mode client (TUI-only fast path)
+    let control_enabled = fleet.tmux.should_attempt_control(tmux_env, std.sys.Env.var("FLEET_CONTROL_MODE"))
+    let control_latch = fleet.tmux.ControlLatch { dead: false }
+    let control_box = Vec.new_linear<fleet.tmux.TmuxControlClient>()
+    if control_enabled {
+        let conn: Option<fleet.tmux.TmuxControlClient> = try {
+            .Some(fleet.tmux.TmuxControlClient.connect()?)
+        } catch {
+            _ => .None
+        }
+        match move conn {
+            .Some(c) => control_box.push_linear(move c),
+            .None => (),
+        }
+    }
+
+    // Replay leftover keystrokes captured during OSC 11 detection
+    if !leftover.is_empty() {
+        handle_input_bytes(mut rt, leftover.view_of(), tty.size())
+    }
+
+    // Initial draw
+    if rt.needs_render && !rt.app.should_quit {
+        let frame = fleet.tui.render(rt.app, tty.size(), rt.colors)
+        tty.write_str(frame)
+        tty.set_pane_title(fleet.tui.pane_title())
+        rt.needs_render = false
+    }
+
+    let now_ns = std.perf.now_ns()
+    let next_fast_ns = now_ns + FAST_REFRESH_NS
+    let next_slow_ns = now_ns + SLOW_REFRESH_NS
+    let next_anim_ns = now_ns + ANIMATION_NS
+    let next_watch_ns = now_ns + WATCH_POLL_NS
+    let wake_interval_ns: u64 = if rt.sidebar_pane.is_some() { 25_000_000u64 } else { 50_000_000u64 }
+    let next_wake_ns = now_ns + wake_interval_ns
+    let last_dir_sig = dir_signature(rt.status_dirs.view_of())
+
+    let scratch = Vec.filled<u8>(4096u64, 0u8)
+
+    while !rt.app.should_quit {
+        let deadline = std.num.min(next_fast_ns, next_slow_ns)
+        deadline = std.num.min(deadline, next_watch_ns)
+        if !control_latch.dead && !control_box.is_empty_linear() {
+            deadline = std.num.min(deadline, next_wake_ns)
+        }
+        let anim_active = !is_typing_mode(rt.app)
+            && (rt.app.mode == .Dashboard || rt.app.mode == .Preview)
+            && rt.app.summary().busy > 0u64
+        if anim_active {
+            deadline = std.num.min(deadline, next_anim_ns)
+        }
+        let prev_active = rt.app.mode == .Preview || rt.app.is_live() || watching_question(rt.app)
+        if prev_active {
+            let prev_cadence = if rt.app.is_live() || watching_question(rt.app) {
+                PASSTHROUGH_REFRESH_NS
+            } else {
+                PREVIEW_REFRESH_NS
+            }
+            let next_prev = rt.preview_attempt_ns + prev_cadence
+            deadline = std.num.min(deadline, next_prev)
+        }
+
+        let n = tty.host.read(deadline, mut scratch.items.slice_mut(0u64, 4096u64))
+        if n > 0i64 {
+            if tty.host.last_read_was_report() {
+                rt.needs_render = true
+            } else {
+                handle_input_bytes(mut rt, scratch.view_of()[0u64..n.to_u64()], tty.size())
+            }
+        } else if n == 0i64 && !tty.host.is_tty() {
+            // EOF on non-TTY stdin
+            break
+        }
+
+        if rt.app.should_quit { break }
+
+        let after_ns = std.perf.now_ns()
+        let force_fast = false
+
+        // Poll control-mode wakes (non-blocking)
+        if !control_latch.dead && !control_box.is_empty_linear() && after_ns >= next_wake_ns {
+            next_wake_ns = after_ns + wake_interval_ns
+            let popped: Option<fleet.tmux.TmuxControlClient> = try { .Some(control_box.pop_linear()?) } catch { _ => .None }
+            match move popped {
+                .Some(c) => {
+                    if c.poll_wakes() { force_fast = true }
+                    if c.is_dead() {
+                        fleet.tmux.flip_control_dead(mut control_latch)
+                        c.close()
+                    } else {
+                        control_box.push_linear(move c)
+                    }
+                }
+                .None => (),
+            }
+        }
+
+        // Poll status-dir mtime changes (~100ms)
+        if after_ns >= next_watch_ns {
+            next_watch_ns = after_ns + WATCH_POLL_NS
+            let sig = dir_signature(rt.status_dirs.view_of())
+            if sig != last_dir_sig {
+                last_dir_sig = sig
+                force_fast = true
+            }
+        }
+
+        // Slow or fast refresh
+        let do_slow = after_ns >= next_slow_ns
+        let do_fast = force_fast || after_ns >= next_fast_ns
+        if do_slow || do_fast {
+            if do_slow { next_slow_ns = after_ns + SLOW_REFRESH_NS }
+            next_fast_ns = after_ns + FAST_REFRESH_NS
+
+            let states: Vec<fleet.state.AgentState> = if !control_latch.dead && !control_box.is_empty_linear() {
+                let popped: Option<fleet.tmux.TmuxControlClient> = try { .Some(control_box.pop_linear()?) } catch { _ => .None }
+                match move popped {
+                    .Some(c) => {
+                        let res: Result<Vec<fleet.state.AgentState>, fleet.tmux.TmuxControlError> = try {
+                            let s = if do_slow {
+                                rt.eng.full_refresh_states_tui(rt.dirs.view_of(), mut c)?
+                            } else {
+                                rt.eng.refresh_states_tui(rt.dirs.view_of(), mut c)?
+                            }
+                            Result.Ok(s)
+                        } catch {
+                            e => Result.Err(e)
+                        }
+                        match res {
+                            .Ok(s) => {
+                                control_box.push_linear(move c)
+                                s
+                            }
+                            .Err(_) => {
+                                fleet.tmux.flip_control_dead(mut control_latch)
+                                c.close()
+                                if do_slow {
+                                    rt.eng.full_refresh_states(rt.dirs.view_of(), true)
+                                } else {
+                                    rt.eng.refresh_states(rt.dirs.view_of())
+                                }
+                            }
+                        }
+                    }
+                    .None => if do_slow {
+                        rt.eng.full_refresh_states(rt.dirs.view_of(), true)
+                    } else {
+                        rt.eng.refresh_states(rt.dirs.view_of())
+                    },
+                }
+            } else if do_slow {
+                rt.eng.full_refresh_states(rt.dirs.view_of(), true)
+            } else {
+                rt.eng.refresh_states(rt.dirs.view_of())
+            }
+
+            if rt.sidebar_pane is .Some(sp) {
+                let refs = sidebar_refs_from_states(states.view_of())
+                let cols = tty.size().cols
+                let clients_out: Option<str> = if !control_latch.dead && !control_box.is_empty_linear() {
+                    let popped: Option<fleet.tmux.TmuxControlClient> = try { .Some(control_box.pop_linear()?) } catch { _ => .None }
+                    match move popped {
+                        .Some(c) => {
+                            let r: Result<str, fleet.tmux.TmuxControlError> = try {
+                                Result.Ok(c.run("list-clients -F '${fleet.cli.SIDEBAR_CLIENT_FORMAT}'")?)
+                            } catch {
+                                e => Result.Err(e)
+                            }
+                            match r {
+                                .Ok(out) => {
+                                    control_box.push_linear(move c)
+                                    .Some(out)
+                                }
+                                .Err(_) => {
+                                    fleet.tmux.flip_control_dead(mut control_latch)
+                                    c.close()
+                                    .None
+                                }
+                            }
+                        }
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                rt.sidebar_client_pid = match clients_out {
+                    .Some(out) => fleet.cli.follow_sidebar_with(sp, rt.sidebar_client_pid, refs.view_of(), cols, out),
+                    .None => fleet.cli.follow_sidebar(sp, rt.sidebar_client_pid, refs.view_of(), cols),
+                }
+            }
+
+            maybe_notify(mut rt, states.view_of())
+            let typing = is_typing_mode(rt.app)
+            let prev_target_status: Option<fleet.state.AgentStatus> = match rt.app.action_state() {
+                .Some(s) => .Some(s.status),
+                .None => .None,
+            }
+            apply_states(mut rt, move states)
+            let new_target_status: Option<fleet.state.AgentStatus> = match rt.app.action_state() {
+                .Some(s) => .Some(s.status),
+                .None => .None,
+            }
+            let send_status_changed = rt.app.mode == .Send && new_target_status != prev_target_status
+            if typing && rt.app.action_error.is_none() && !send_status_changed {
+                rt.needs_render = false
+            }
+        }
+
+        // Preview refresh (PREVIEW / PASSTHROUGH / ANSWER / empty Codex SEND)
+        let prev_needed = rt.app.mode == .Preview || rt.app.is_live() || watching_question(rt.app)
+        if prev_needed {
+            let target = if rt.app.is_live() || watching_question(rt.app) {
+                rt.app.action_state()
+            } else {
+                rt.app.selected_state()
+            }
+            if target is .Some(sel) {
+                let ttl_ns = if rt.app.is_live() || watching_question(rt.app) {
+                    PASSTHROUGH_REFRESH_NS
+                } else {
+                    PREVIEW_REFRESH_NS
+                }
+                let due = rt.preview_attempt_pane != .Some(sel.pane_id.clone())
+                    || after_ns >= rt.preview_attempt_ns + ttl_ns
+                if due {
+                    rt.preview_attempt_pane = .Some(sel.pane_id.clone())
+                    rt.preview_attempt_ns = after_ns
+                    let snap_opt: Option<fleet.tui.PreviewSnapshot> = if !control_latch.dead && !control_box.is_empty_linear() {
+                        let popped: Option<fleet.tmux.TmuxControlClient> = try { .Some(control_box.pop_linear()?) } catch { _ => .None }
+                        match move popped {
+                            .Some(c) => {
+                                let r: Result<fleet.tui.PreviewSnapshot, fleet.tmux.TmuxControlError> = try {
+                                    Result.Ok(fleet.tui.read_preview_via(sel.pane_id, mut c)?)
+                                } catch {
+                                    e => Result.Err(e)
+                                }
+                                match r {
+                                    .Ok(sn) => {
+                                        control_box.push_linear(move c)
+                                        .Some(sn)
+                                    }
+                                    .Err(_) => {
+                                        fleet.tmux.flip_control_dead(mut control_latch)
+                                        c.close()
+                                        try { .Some(fleet.tui.read_preview_fork(sel.pane_id)?) } catch { _ => .None }
+                                    }
+                                }
+                            }
+                            .None => try { .Some(fleet.tui.read_preview_fork(sel.pane_id)?) } catch { _ => .None },
+                        }
+                    } else {
+                        try { .Some(fleet.tui.read_preview_fork(sel.pane_id)?) } catch { _ => .None }
+                    }
+                    match snap_opt {
+                        .Some(snap) => {
+                            let lines = snap.screen.split("\n")
+                            rt.app.preview = .Some(snap)
+                            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                            if rt.app.mode == .Answer {
+                                fleet.tui.refresh_answer(mut rt.app, lines.view_of(), now_ms)
+                            } else if watching_question(rt.app)
+                                && fleet.tui.question_kind(sel.agent_type, lines.view_of()).is_some()
+                            {
+                                let _ = fleet.tui.try_enter_answer(mut rt.app)
+                            }
+                            rt.needs_render = true
+                        }
+                        .None => {
+                            rt.app.action_error = .Some("Preview unavailable")
+                            rt.needs_render = true
+                        }
+                    }
+                }
+            }
+        }
+
+        // Spinner animation tick
+        if anim_active && after_ns >= next_anim_ns {
+            next_anim_ns = after_ns + ANIMATION_NS
+            rt.app.spinner_frame = (rt.app.spinner_frame + 1u64) % 10u64
+            rt.needs_render = true
+        }
+
+        if rt.needs_render && !rt.app.should_quit {
+            let frame = fleet.tui.render(rt.app, tty.size(), rt.colors)
+            tty.write_str(frame)
+            tty.set_pane_title(fleet.tui.pane_title())
+            rt.needs_render = false
+        }
+    }
+
+    control_box.drain_with { move c => c.close() }
+    tty.close()
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if fleet.cli.handle_cli(args.view_of()) is .Some(code) {
+            return code
+        }
+        provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+            launch_tui(args.view_of())
+        }
+    }
+}

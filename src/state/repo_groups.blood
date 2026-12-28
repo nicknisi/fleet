@@ -1,0 +1,81 @@
+namespace fleet.state
+
+@derive(Eq, Show)
+pub struct RepoGroup {
+    pub repo_id: str,
+    pub worktree_count: u64,
+    pub member_panes: Vec<str>,
+}
+
+pub fn compute_repo_groups(states: [AgentState]) -> Map<str, RepoGroup> {
+    let groups: Map<str, RepoGroup> = Map.new()
+    let worktrees_by_repo: Map<str, Set<str>> = Map.new()
+
+    for s in states {
+        let .Some(git) = s.git else { continue }
+        let repo_id = git.repo_id
+        let members: Vec<str> = match groups.lookup(repo_id) {
+            .Some(g) => g.member_panes,
+            .None => [],
+        }
+        members.push(s.pane_id.clone())
+        let wts: Set<str> = match worktrees_by_repo.lookup(repo_id) {
+            .Some(set) => set,
+            .None => Set.new(),
+        }
+        let _ = wts.insert(git.worktree_root.clone())
+        let wt_count = wts.len()
+        worktrees_by_repo.insert(repo_id.clone(), move wts)
+        groups.insert(
+            repo_id.clone(),
+            RepoGroup {
+                repo_id: repo_id.clone(),
+                worktree_count: wt_count,
+                member_panes: move members,
+            },
+        )
+    }
+
+    groups
+}
+
+priv fn path_basename(p: str) -> str {
+    let trimmed = p.clone()
+    while trimmed.len() > 1u64 && trimmed.ends_with("/") {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 0x2fu8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => trimmed[(idx + 1u64)..trimmed.len()].clone(),
+        .None => trimmed,
+    }
+}
+
+priv fn path_dirname(p: str) -> str {
+    try { std.path.parent(p)? } catch { _ => "" }
+}
+
+pub fn repo_label_from_id(repo_id: str) -> str {
+    let base = path_basename(repo_id)
+    if base == ".git" {
+        return path_basename(path_dirname(repo_id))
+    }
+    if base.ends_with(".git") && base.len() > 4u64 {
+        return base[0u64..(base.len() - 4u64)].clone()
+    }
+    base
+}
+
+pub fn sibling_worktree_count(state: AgentState, groups: Map<str, RepoGroup>) -> u64 {
+    let .Some(git) = state.git else { return 0u64 }
+    let count = match groups.get_view(git.repo_id) {
+        .Some(g) => g.worktree_count,
+        .None => 1u64,
+    }
+    if count > 1u64 { count - 1u64 } else { 0u64 }
+}

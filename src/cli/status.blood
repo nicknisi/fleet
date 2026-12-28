@@ -1,0 +1,199 @@
+namespace fleet.cli
+
+pub const DEFAULT_CHIP_SEPARATOR: str = "│"
+priv const SIDEBAR_BUTTON: str = "#[range=user|__sidebar__]#[fg=cyan] ☰ #[norange]"
+
+pub fn format_age_at(ts: i64, now_secs: i64) -> str {
+    fleet.state.format_age_delta(now_secs - ts)
+}
+
+priv fn clip_30_chars(name: str) -> str {
+    if std.text.char_count(name) <= 30u64 { return name.clone() }
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let count: u64 = 0u64
+    for c in name.chars() {
+        if count >= 29u64 { break }
+        let _ = out.push_scalar(c)
+        count += 1u64
+    }
+    out.push_str("…")
+    out.to_str() ?? name.clone()
+}
+
+pub fn format_status_line_at(
+    states: [fleet.state.AgentState],
+    separator: Option<str>,
+    now_secs: i64,
+) -> str {
+    let filtered: Vec<fleet.state.AgentState> = []
+    for s in states {
+        if fleet.state.needs_attention(s.status) {
+            filtered.push(s.clone())
+        }
+    }
+    filtered.sort_by { a, b => fleet.state.compare_status(a.status, b.status) }
+
+    let entries: Vec<str> = []
+    let has_done = false
+    for s in filtered {
+        if s.status == .Done { has_done = true }
+        let display = fleet.state.status_display(s.status)
+        let name = fleet.state.agent_session_name(s) ?? fleet.state.window_label(s)
+        let clipped = clip_30_chars(name)
+        let label = clipped.replace("#", "##")
+        let age = format_age_at(s.ts, now_secs)
+        entries.push(
+            "#[range=user|${s.pane_id}]#[fg=${display.color}]${display.icon} #[fg=${display.color},bold]${label}#[nobold,fg=default] ${age}#[norange]",
+        )
+    }
+
+    if has_done {
+        entries.push("#[range=user|${fleet.state.ACK_ALL_RANGE}]#[fg=brightblack]✕ clear#[norange]")
+    }
+
+    let joiner = match separator {
+        .Some(sep) => " #[fg=brightblack]$sep ",
+        .None => "  ",
+    }
+    let joined = std.text.join(entries, joiner)
+    "$SIDEBAR_BUTTON$joined"
+}
+
+pub fn format_status_line(states: [fleet.state.AgentState], separator: Option<str>) -> str needs { std.sys.Clock } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    format_status_line_at(states, separator, now_secs)
+}
+
+pub fn format_plain_status(states: [fleet.state.AgentState], session: str) -> str {
+    let session_states: Vec<fleet.state.AgentState> = []
+    for s in states {
+        if s.session == session { session_states.push(s.clone()) }
+    }
+    if session_states.is_empty() { return "idle 0" }
+    session_states.sort_by { a, b => fleet.state.compare_status(a.status, b.status) }
+    let most_urgent = session_states[0u64].status
+    let needs_count: u64 = 0u64
+    for s in session_states {
+        if fleet.state.needs_attention(s.status) { needs_count += 1u64 }
+    }
+    "${most_urgent.wire_name()} $needs_count"
+}
+
+pub fn format_tmux_status(states: [fleet.state.AgentState], session: str) -> str {
+    let session_states: Vec<fleet.state.AgentState> = []
+    for s in states {
+        if s.session == session { session_states.push(s.clone()) }
+    }
+    if session_states.is_empty() { return "" }
+    session_states.sort_by { a, b => fleet.state.compare_status(a.status, b.status) }
+    let most_urgent = session_states[0u64].status
+    if !fleet.state.needs_attention(most_urgent) { return "" }
+    let display = fleet.state.status_display(most_urgent)
+    "#[fg=${display.color}] ${display.icon} "
+}
+
+pub fn window_color_args(states: [fleet.state.AgentState]) -> Vec<Vec<str>> {
+    let by_win: Map<str, Vec<fleet.state.AgentState>> = Map.new()
+    for s in states {
+        if s.window_id.is_empty() { continue }
+        let list: Vec<fleet.state.AgentState> = match by_win.lookup(s.window_id) {
+            .Some(l) => l,
+            .None => [],
+        }
+        list.push(s.clone())
+        by_win.insert(s.window_id.clone(), move list)
+    }
+    let out: Vec<Vec<str>> = []
+    by_win.for_each { win_id, group =>
+        let sorted = group.clone()
+        sorted.sort_by { a, b => fleet.state.compare_status(a.status, b.status) }
+        let worst = sorted[0u64].status
+        if fleet.state.needs_attention(worst) {
+            let color = fleet.state.status_display(worst).color
+            out.push(["set", "-w", "-t", win_id.clone(), "@fleet_state", color])
+        } else {
+            out.push(["set", "-w", "-u", "-t", win_id.clone(), "@fleet_state"])
+        }
+    }
+    out
+}
+
+pub fn window_busy_args(states: [fleet.state.AgentState]) -> Vec<Vec<str>> {
+    let busy: Map<str, bool> = Map.new()
+    for s in states {
+        if s.window_id.is_empty() { continue }
+        let cur = busy.lookup(s.window_id) ?? false
+        busy.insert(s.window_id.clone(), cur || s.status == .Busy)
+    }
+    let out: Vec<Vec<str>> = []
+    busy.for_each { win_id, on =>
+        if on {
+            out.push(["set", "-w", "-t", win_id.clone(), "@fleet_busy", "1"])
+        } else {
+            out.push(["set", "-w", "-u", "-t", win_id.clone(), "@fleet_busy"])
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct RunJsonResult {
+    pub stdout: str,
+    pub code: u8,
+}
+
+pub fn run_status_json(
+    args: [str],
+    states: [fleet.state.AgentState],
+    tmux_ok: bool,
+    now_ms: i64,
+) -> RunJsonResult {
+    let selector: Option<str> = .None
+    for a in args {
+        if !a.starts_with("--") {
+            selector = .Some(a.clone())
+            break
+        }
+    }
+    let all_agents: Vec<fleet.state.AgentState> = []
+    for s in states {
+        if is_agent(s) { all_agents.push(s.clone()) }
+    }
+    let matched: Vec<fleet.state.AgentState> = match selector {
+        .None => all_agents.clone(),
+        .Some(sel) => {
+            let (_, m) = fleet.state.resolve_state_selector(sel, states)
+            let only_agents: Vec<fleet.state.AgentState> = []
+            for s in move m {
+                if is_agent(s) { only_agents.push(move s) }
+            }
+            only_agents
+        }
+    }
+
+    let outcome = classify_outcome(tmux_ok, all_agents.len(), selector.is_some(), matched.len())
+    let json = encode_envelope_json(matched.view_of(), all_agents.view_of(), outcome, selector, now_ms, .None)
+    RunJsonResult { stdout: json, code: outcome_exit_code(outcome) }
+}
+
+pub fn run_status(args: [str], states: [fleet.state.AgentState]) -> str needs { std.sys.Clock } {
+    let tmux_mode = false
+    let statusline_mode = false
+    let session = ""
+    for a in args {
+        if a == "--tmux" {
+            tmux_mode = true
+        } else if a == "--statusline" {
+            statusline_mode = true
+        } else if !a.starts_with("--") && session.is_empty() {
+            session = a.clone()
+        }
+    }
+    if statusline_mode {
+        return format_status_line(states, .Some(DEFAULT_CHIP_SEPARATOR))
+    }
+    if tmux_mode {
+        return format_tmux_status(states, session)
+    }
+    format_plain_status(states, session)
+}

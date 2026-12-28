@@ -1,0 +1,129 @@
+namespace fleet.terminal
+
+test "parse_osc11_reply and strip_osc11_reply" {
+    assert parse_osc11_reply(b"\x1b]11;rgb:1e1e/2e2e/3e3e\x07") == .Some(Rgb { r: 30u8, g: 46u8, b: 62u8 })
+    assert parse_osc11_reply(b"\x1b]11;rgb:ff/ff/ff\x1b\\") == .Some(Rgb { r: 255u8, g: 255u8, b: 255u8 })
+    assert parse_osc11_reply(b"\x1b]11;rgb:1e1e/2e").is_none()
+    assert parse_osc11_reply(b"jjq").is_none()
+    assert parse_osc11_reply(b"j\x1b]11;rgb:0000/0000/0000\x07k") == .Some(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+
+    let stripped = strip_osc11_reply(b"j\x1b]11;rgb:1e1e/2e2e/3e3e\x07k")
+    assert std.text.from_utf8(stripped)? == "jk"
+    let plain = strip_osc11_reply(b"abc")
+    assert std.text.from_utf8(plain)? == "abc"
+}
+
+test "luminance, mode_from_background, mode_from_color_fg_bg" {
+    assert luminance(Rgb { r: 0u8, g: 0u8, b: 0u8 }) == 0.0
+    assert mode_from_background(Rgb { r: 0u8, g: 0u8, b: 0u8 }) == .Dark
+    assert mode_from_background(Rgb { r: 255u8, g: 255u8, b: 255u8 }) == .Light
+    assert mode_from_background(Rgb { r: 30u8, g: 30u8, b: 46u8 }) == .Dark
+
+    assert mode_from_color_fg_bg("15;0") == .Some(.Dark)
+    assert mode_from_color_fg_bg("0;15") == .Some(.Light)
+    assert mode_from_color_fg_bg("0;default;7") == .Some(.Light)
+    assert mode_from_color_fg_bg("15;8") == .Some(.Dark)
+    assert mode_from_color_fg_bg("banana").is_none()
+}
+
+test "parse_theme_color_str maps 16 ANSI names and RGB hex" {
+    assert parse_theme_color_str("black")? == ThemeColor.Ansi { code: 30u8 }
+    assert parse_theme_color_str("white")? == ThemeColor.Ansi { code: 37u8 }
+    assert parse_theme_color_str("bright-black")? == ThemeColor.Ansi { code: 90u8 }
+    assert parse_theme_color_str("bright-white")? == ThemeColor.Ansi { code: 97u8 }
+    assert parse_theme_color_str("#cba6f7")? == ThemeColor.Rgb { r: 203u8, g: 166u8, b: 247u8 }
+    assert parse_theme_color_str("#CBA6F7")? == ThemeColor.Rgb { r: 203u8, g: 166u8, b: 247u8 }
+
+    let bad = try { let _ = parse_theme_color_str("#fff")?; false } catch { PaletteError { .. } => true }
+    assert bad
+    let bad2 = try { let _ = parse_theme_color_str("orange")?; false } catch { PaletteError { .. } => true }
+    assert bad2
+}
+
+test "parse_state_palette_str validates complete TOML palettes" {
+    let valid_toml = """
+[colors]
+permit = "yellow"
+question = "#CBA6F7"
+done = "green"
+busy = "#fab387"
+idle = "blue"
+shell = "bright-black"
+down = "#45475a"
+"""
+    let pal = parse_state_palette_str(valid_toml)?
+    assert pal.permit == ThemeColor.Ansi { code: 33u8 }
+    assert pal.question == ThemeColor.Rgb { r: 203u8, g: 166u8, b: 247u8 }
+
+    let missing_err = try {
+        let _ = parse_state_palette_str("[colors]\npermit = \"yellow\"\n")?
+        ""
+    } catch {
+        PaletteError { message } => message
+    }
+    assert missing_err.contains("missing color")
+
+    let unknown_err = try {
+        let _ = parse_state_palette_str("[colors]\naccent = \"red\"\n")?
+        ""
+    } catch {
+        PaletteError { message } => message
+    }
+    assert unknown_err.contains("unknown color key \"accent\"")
+
+    let no_table_err = try {
+        let _ = parse_state_palette_str("foo = \"bar\"\n")?
+        ""
+    } catch {
+        PaletteError { message } => message
+    }
+    assert no_table_err == "theme must contain a [colors] table"
+}
+
+test "resolve_theme_path and load_custom_state_palette_from" {
+    assert resolve_theme_path(.None, "/home/test") == "/home/test/.config/fleet/theme.toml"
+    assert resolve_theme_path(.Some(""), "/home/test") == "/home/test/.config/fleet/theme.toml"
+    assert resolve_theme_path(.Some("/tmp/config"), "/home/test") == "/tmp/config/fleet/theme.toml"
+
+    provide { std.sys.MemFs } {
+        let (p0, w0) = load_custom_state_palette_from("/missing/theme.toml")
+        assert p0.is_none() && w0.is_none()
+
+        std.sys.Fs.make_dir_all("/cfg/fleet")?
+        std.sys.write_text(
+            "/cfg/fleet/theme.toml",
+            "[colors]\npermit = \"yellow\"\nquestion = \"#CBA6F7\"\ndone = \"green\"\nbusy = \"#fab387\"\nidle = \"blue\"\nshell = \"bright-black\"\ndown = \"#45475a\"\n",
+        )?
+        let (p1, w1) = load_custom_state_palette_from("/cfg/fleet/theme.toml")
+        assert p1.is_some() && w1.is_none()
+
+        std.sys.write_text("/cfg/fleet/bad.toml", "not = [valid")?
+        let (p2, w2) = load_custom_state_palette_from("/cfg/fleet/bad.toml")
+        assert p2.is_none()
+        let .Some(msg) = w2 else { assert false; return }
+        assert msg.contains("/cfg/fleet/bad.toml")
+    }
+}
+
+test "resolve_theme_mode, resolve_theme_selection, should_query_osc" {
+    assert resolve_theme_mode(ThemeSignals {}) == .Dark
+    assert resolve_theme_mode(ThemeSignals { env_theme: .Some("light"), tmux_option: .Some("dark"), mac_appearance: .Some(.Dark) }) == .Light
+    assert resolve_theme_mode(ThemeSignals { env_theme: .Some("solarized") }) == .Dark
+    assert resolve_theme_mode(ThemeSignals { tmux_option: .Some("light"), osc_background: .Some(Rgb { r: 0u8, g: 0u8, b: 0u8 }) }) == .Light
+    assert resolve_theme_mode(ThemeSignals { osc_background: .Some(Rgb { r: 255u8, g: 255u8, b: 255u8 }), color_fg_bg: .Some("15;0") }) == .Light
+    assert resolve_theme_mode(ThemeSignals { color_fg_bg: .Some("0;15"), mac_appearance: .Some(.Dark) }) == .Light
+    assert resolve_theme_mode(ThemeSignals { mac_appearance: .Some(.Light) }) == .Light
+
+    let sel = resolve_theme_selection(ThemeSignals {
+        env_theme: .Some("solarized"),
+        osc_background: .Some(Rgb { r: 255u8, g: 255u8, b: 255u8 }),
+        custom_palette: .Some(MOCHA_PALETTE),
+    })
+    assert sel == ThemeSelection.Palette { palette: MOCHA_PALETTE }
+
+    assert !should_query_osc(.Some("/tmp/tmux,1,0"), .None, .None, .None)
+    assert !should_query_osc(.None, .Some("dark"), .None, .None)
+    assert !should_query_osc(.None, .None, .Some("light"), .None)
+    assert !should_query_osc(.None, .None, .None, .Some(MOCHA_PALETTE))
+    assert should_query_osc(.None, .None, .None, .None)
+}
