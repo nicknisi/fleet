@@ -11,7 +11,7 @@ Fleet watches your Claude Code sessions, shows which agents need attention, and 
 ### Homebrew
 
 ```bash
-brew install nicknisi/formulae/fleet
+brew install nicknisi/tap/fleet
 ```
 
 ### From source
